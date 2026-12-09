@@ -36,6 +36,8 @@ struct ContinueSystem {
     var frontmostBundleID: () -> String?
     /// The app to put back in front afterwards.
     var frontmostApplication: () -> NSRunningApplication?
+    /// Brings that app back in front.
+    var activateApp: (NSRunningApplication) -> Void
     var screenLocked: () -> Bool
     var secondsSinceTypingOrClicking: () -> Double
     /// The modifiers a key state holds down right now.
@@ -61,6 +63,7 @@ struct ContinueSystem {
         canType: { AXIsProcessTrusted() },
         frontmostBundleID: { NSWorkspace.shared.frontmostApplication?.bundleIdentifier },
         frontmostApplication: { NSWorkspace.shared.frontmostApplication },
+        activateApp: { $0.activate() },
         screenLocked: {
             guard let info = CGSessionCopyCurrentDictionary() as? [String: Any] else { return true }
             return (info["CGSSessionScreenIsLocked"] as? Bool) == true || (info["kCGSSessionOnConsoleKey"] as? Bool) == false
@@ -132,6 +135,11 @@ final class Continuer {
     static var unlockedAt: Date?
     static let settleAfterUnlock: TimeInterval = 5
     static var system = ContinueSystem.live
+    /// The last Continue outcome as a category word and a time, in memory only (never a title or path).
+    static var lastOutcome: (word: String, at: Date)?
+    static func record(_ outcome: String) {
+        lastOutcome = (StatusSummary.continueWord(for: outcome), system.now())
+    }
 
     init(store: Store) {
         self.store = store
@@ -179,6 +187,7 @@ final class Continuer {
         let previous = Self.system.frontmostApplication()
         var borrowedFocus = false
         var sent = 0
+        var skipReason: String?  // why the last chat of a Continue now run was skipped
         for (index, session) in sessions.enumerated() {
             // Claude Code's own auto-continue may have resumed it in the meantime.
             guard let current = store.sessions[session.id], current.mood == .paused else { continue }
@@ -186,17 +195,21 @@ final class Continuer {
             switch Jump.target(host: current.host, cwd: current.cwd) {
             case .terminalTab(let bundleID, let tty):
                 Self.system.sendToTab(bundleID, tty)
+                Self.record("sent")
                 sent += 1
             case .desktopChat(let sessionID):
                 guard Self.canType else {
                     Log.note("no Accessibility permission, not typing into the Claude app")
                     store.continueStatus = "Allow Buddy in Accessibility to continue chats"
+                    Self.record("skipped")
                     return
                 }
                 guard await waitUntilSafeToType(manual: manual) else {
                     // Locked (or you kept typing): no keystrokes now. Unlocking retries it.
                     Log.note("continue \(current.name): skipped: \(Self.screenLocked ? "screen locked" : "you were typing")")
                     if !manual { store.continueSkipped(session.id) }
+                    Self.record("skipped")
+                    skipReason = Self.skipMessage(for: Self.screenLocked ? "skipped: screen locked" : "skipped: you were typing")
                     continue
                 }
                 guard store.sessions[session.id]?.mood == .paused else { continue }
@@ -208,24 +221,48 @@ final class Continuer {
                     store.showJumpNotice(opened.message)
                     Log.note("continue \(current.name): skipped: couldn't open that chat (\(opened))")
                     if !manual { store.continueSkipped(session.id) }
+                    Self.record("skipped")
+                    skipReason = Self.skipMessage(for: "skipped: couldn't open that chat")
                     continue
                 }
                 let outcome = await continueOpenChat(sessionID: sessionID, storeID: session.id, title: current.title,
                                                      tryAgainFirst: tryAgainFirst)
+                Self.record(outcome)
                 if outcome.hasPrefix("sent") { sent += 1 }
                 if outcome.hasPrefix("skipped"), !manual { store.continueSkipped(session.id) }
+                if outcome.hasPrefix("skipped") { skipReason = Self.skipMessage(for: outcome) }
                 Log.note("continue \(current.name): \(outcome)")
             default:
                 continue
             }
         }
         if borrowedFocus, let previous, previous.bundleIdentifier != Jump.claudeApp {
-            previous.activate()
+            Self.system.activateApp(previous)
         }
         Log.note("continued \(sent) of \(sessions.count) paused chats")
-        store.continueStatus = "Continued \(sent) of \(sessions.count)"
+        // A Continue now run that sent nothing says why (an automatic run stays quiet).
+        let summary = manual && sent == 0 ? (skipReason ?? "Continued 0 of \(sessions.count)")
+                                          : "Continued \(sent) of \(sessions.count)"
+        store.continueStatus = summary
         await Self.system.sleep(.seconds(8))
-        if store.continueStatus == "Continued \(sent) of \(sessions.count)" { store.continueStatus = nil }
+        if store.continueStatus == summary { store.continueStatus = nil }
+    }
+
+    /// A plain one-line reason for a skipped Continue outcome, or nil when it was not skipped.
+    static func skipMessage(for outcome: String) -> String? {
+        guard outcome.hasPrefix("skipped") else { return nil }
+        let reason: String
+        switch outcome {
+        case "skipped: the Claude app is not in front": reason = "the Claude app was not in front"
+        case "skipped: couldn't open that chat": reason = "couldn't open that chat"
+        case "skipped: screen locked": reason = "the screen was locked"
+        case "skipped: you were typing": reason = "you were typing"
+        case "skipped: no Prompt box appeared": reason = "the chat's message box did not appear"
+        case "skipped: the chat's message box has unsent text": reason = "the chat's message box has unsent text"
+        case "skipped: sending was not confirmed": reason = "sending was not confirmed"
+        default: reason = "Buddy couldn't type into the chat's message box"
+        }
+        return "Couldn't continue: \(reason)"
     }
 
     /// Types into the chat the deep link just opened, with the Claude app in front. Keys go
@@ -254,7 +291,13 @@ final class Continuer {
             if attempt == 24 {
                 // Still nothing after about six seconds: open the chat again and bring its
                 // window forward (after waking or unlocking, the first open can get lost).
-                _ = await system.openChat(sessionID)
+                let reopened = await system.openChat(sessionID)
+                if reopened != .opened {
+                    // The link failed this time: whatever chat is in front is not this one,
+                    // so stop looking for a box and type nothing.
+                    store.showJumpNotice(reopened.message)
+                    return "skipped: couldn't open that chat"
+                }
                 system.raiseWindow()
                 await system.sleep(.milliseconds(1200))
             }

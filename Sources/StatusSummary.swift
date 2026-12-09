@@ -51,7 +51,8 @@ struct StatusSummary: Equatable {
     static func diagnostics(hookHealth: HookSetup.Health, appVersion: String, appBuild: String,
                             lastEvent: Date?, now: Date, accessibilityGranted: Bool,
                             exactUsageOn: Bool, usage: UsageReading?,
-                            chatTitlesUnavailable: Bool, macOS: String, arch: String) -> String {
+                            chatTitlesUnavailable: Bool, macOS: String, arch: String,
+                            lastContinue: (word: String, at: Date)? = nil) -> String {
         let summary = build(hookHealth: hookHealth, appVersion: appVersion, lastEvent: lastEvent, now: now,
                             accessibilityGranted: accessibilityGranted, exactUsageOn: exactUsageOn, usage: usage)
         var lines = ["Buddy diagnostics", "App: \(appVersion) (\(appBuild))", "macOS: \(macOS)", "Hardware: \(arch)"]
@@ -60,7 +61,25 @@ struct StatusSummary: Equatable {
             lines.append("\(row.label): \(value)")
         }
         lines.append("Chat titles: \(chatTitlesUnavailable ? "unavailable" : "available")")
+        lines.append(lastContinueLine(lastContinue))
         return lines.joined(separator: "\n")
+    }
+
+    /// The outcome word for the diagnostics line. Only a fixed category ever leaves here, never
+    /// the reason text after "skipped:", which could name a chat or a path.
+    static func continueWord(for outcome: String) -> String {
+        if outcome.hasPrefix("sent") { return "sent" }
+        if outcome.hasPrefix("skipped") { return "skipped" }
+        return "failed"
+    }
+
+    static func lastContinueLine(_ last: (word: String, at: Date)?) -> String {
+        guard let last else { return "Last Continue: none" }
+        let word = ["sent", "skipped", "failed"].contains(last.word) ? last.word : "failed"
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.dateFormat = "HH:mm"
+        return "Last Continue: \(word) at \(f.string(from: last.at))"
     }
 
     static func lastEventText(_ date: Date?, now: Date) -> String {

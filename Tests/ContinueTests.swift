@@ -32,6 +32,9 @@ final class FakeMac {
     var sent: [String] = []
     var pressed = 0
     var opened: [String] = []
+    /// The app that was in front when a run began (nil = nothing to put back), and the apps handed focus back.
+    var previousApp: NSRunningApplication?
+    var reactivated: [pid_t] = []
     /// How the claude:// link ends; anything but .opened is a failed open.
     var openResult: Jump.Outcome = .opened
     private var selectedAll = false
@@ -76,7 +79,8 @@ final class FakeMac {
         ContinueSystem(
             canType: { true },
             frontmostBundleID: { self.front },
-            frontmostApplication: { nil },  // nothing real to put back in front
+            frontmostApplication: { self.previousApp },
+            activateApp: { self.reactivated.append($0.processIdentifier) },
             screenLocked: { self.locked },
             secondsSinceTypingOrClicking: { self.idleSeconds },
             modifierFlags: { $0 == .hidSystemState ? self.stuck : [] },
@@ -304,12 +308,84 @@ func continueTests() async {
             expect(paused, "the chat is still paused")
         }
     }
+    // The app that was in front gets focus back after a failed open, in Auto and manual runs alike
+    for manual in [true, false] {
+        box = setUp()
+        fake.openResult = .fellBackToApp
+        fake.previousApp = NSRunningApplication.current  // stands in for the app the user was using
+        fake.reactivated = []
+        let session = store.sessions[id]!
+        fake.chats[session.title] = box
+        fake.focused = fake.box(92_110, title: "Whatever is in front")
+        await continuer.continueAll([session], manual: manual)
+        expect(fake.reactivated == [NSRunningApplication.current.processIdentifier], "failed open (manual \(manual)): focus goes back to the app that was in front, got \(fake.reactivated)")
+        expect(fake.posted.isEmpty && fake.sent.isEmpty, "failed open (manual \(manual)): still nothing typed")
+        fake.previousApp = nil
+    }
     box = setUp()
     fake.openResult = .opened
     let liveSession = store.sessions[id]!
     fake.chats[liveSession.title] = box
     await continuer.continueAll([liveSession], manual: true)
     expect(fake.sent == ["continue"] && !paused, "when the link opens, continue is still typed, got \(fake.sent)")
+
+    // MARK: 8. The first open works, no box appears, and the second open (about six seconds in) fails
+    for failure in [Jump.Outcome.fellBackToApp, .notRunning] {
+        for manual in [true, false] {
+            box = setUp()
+            fake.chats = [:]  // no message box ever appears
+            var opens = 0
+            var reopening = fake.system
+            reopening.openChat = { _ in opens += 1; return opens == 1 ? .opened : failure }
+            Continuer.system = reopening
+            store.clearJumpNotice()
+            let session = store.sessions[id]!
+            fake.focused = fake.box(92_200, title: "Whatever is in front")
+            fake.previousApp = NSRunningApplication.current
+            fake.reactivated = []
+            await continuer.continueAll([session], manual: manual)
+            expect(fake.reactivated == [NSRunningApplication.current.processIdentifier], "failed retry (\(failure), manual \(manual)): focus goes back to the app that was in front, got \(fake.reactivated)")
+            fake.previousApp = nil
+            expect(opens == 2, "the chat was opened, then retried once, got \(opens) opens")
+            expect(fake.posted.isEmpty && fake.sent.isEmpty && fake.pressed == 0,
+                   "failed retry (\(failure), manual \(manual)): nothing typed or pressed")
+            expect(fake.textIn(fake.focused!) == "", "the chat in front is untouched")
+            expect(store.jumpNotice == failure.message && failure.message != nil, "failed retry shows the jump banner, got \(store.jumpNotice ?? "nil")")
+            expect(paused, "the chat is still paused")
+        }
+    }
+    box = setUp()
+    fake.chats = [:]
+    var directOpens = 0
+    var directly = fake.system
+    directly.openChat = { _ in directOpens += 1; return .fellBackToApp }
+    Continuer.system = directly
+    outcome = await continueChat()
+    expect(outcome == "skipped: couldn't open that chat" && directOpens == 1 && fake.posted.isEmpty,
+           "a failed retry ends the wait at once with a skipped outcome, got \(outcome) after \(directOpens) opens")
+
+    // MARK: 9. A manual run that skipped says why; an automatic one stays quiet
+    expect(Continuer.skipMessage(for: "sent") == nil && Continuer.skipMessage(for: "sent (not confirmed)") == nil, "skip message: none for a send")
+    expect(Continuer.skipMessage(for: "skipped: the Claude app is not in front") == "Couldn't continue: the Claude app was not in front", "skip message: not in front")
+    expect(Continuer.skipMessage(for: "skipped: couldn't open that chat") == "Couldn't continue: couldn't open that chat", "skip message: open failed")
+    expect(Continuer.skipMessage(for: "skipped: keys did not reach the chat's message box") == "Couldn't continue: Buddy couldn't type into the chat's message box", "skip message: other skips")
+    for manual in [true, false] {
+        box = setUp()
+        fake.chats = [:]
+        var failing = fake.system
+        failing.openChat = { _ in .fellBackToApp }
+        let session = store.sessions[id]!
+        var shown: String?
+        let baseSleep = failing.sleep
+        failing.sleep = { d in
+            if d == .seconds(8) { shown = store.continueStatus }  // the final status, before it clears
+            await baseSleep(d)
+        }
+        Continuer.system = failing
+        await continuer.continueAll([session], manual: manual)
+        expect(manual ? shown == "Couldn't continue: couldn't open that chat" : shown == "Continued 0 of 1",
+               "manual \(manual): status after a skipped run, got \(shown ?? "nil")")
+    }
 
     Continuer.system = .live
 }

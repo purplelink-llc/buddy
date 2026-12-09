@@ -921,7 +921,8 @@ enum Transcript {
 /// Reads chat titles from the Claude app's per-chat files. Only the first 16 KB is read: the
 /// title sits in the first few KB, and the rest of the file is a large tool list.
 /// `filesUnreadable()` may run on a background queue (it touches only lock-guarded state);
-/// `title(for:)` and its cache are main-thread only.
+/// `title(for:)` and its path cache are main-thread only; the parse cache is lock-guarded because
+/// both entry points share it.
 final class ChatTitles: @unchecked Sendable {
     let root: URL
     private var paths: [String: URL] = [:]
@@ -943,7 +944,7 @@ final class ChatTitles: @unchecked Sendable {
     func filesUnreadable() -> Bool {
         let files = allFiles()
         guard !files.isEmpty else { return false }
-        if files.contains(where: { Self.isHealthy($0) }) { return false }
+        if files.contains(where: { Self.isHealthy($0, using: self) }) { return false }
         logLock.lock()
         let first = !loggedUnreadable
         loggedUnreadable = true
@@ -954,23 +955,76 @@ final class ChatTitles: @unchecked Sendable {
         return true
     }
 
-    /// Files above this size are not parsed in full;
-    /// they count as healthy when they start like a JSON object.
+    /// Files above this size are not parsed in full; they use the cheap start and end check.
     static let maxParseBytes = 4 * 1024 * 1024
 
-    private static func isHealthy(_ url: URL) -> Bool {
+    /// Cheap shape check without a parse: the file starts with { and ends with } (ignoring
+    /// whitespace). Reads only the last 4 KB. A file cut off mid-write starts like an object but
+    /// does not end like one.
+    private static func looksLikeObject(_ handle: FileHandle, head: Data, size: Int) -> Bool {
+        let space: (UInt8) -> Bool = { $0 == 0x20 || $0 == 0x0A || $0 == 0x0D || $0 == 0x09 }
+        guard head.first(where: { !space($0) }) == UInt8(ascii: "{"),
+              (try? handle.seek(toOffset: UInt64(max(0, size - 4096)))) != nil,
+              let tail = try? handle.readToEnd() else { return false }
+        return tail.last(where: { !space($0) }) == UInt8(ascii: "}")
+    }
+
+    private static let titlePattern = #""title":"((?:[^"\\]|\\.)*)""#
+
+    /// The `"title":"..."` literal in the first 16 KB, if any. Shared by `title(for:)` and `isHealthy`
+    /// so both agree on what counts as an early title.
+    private static func earlyTitleLiteral(_ head: Data) -> String? {
+        let text = String(decoding: head, as: UTF8.self)
+        guard let range = text.range(of: titlePattern, options: .regularExpression) else { return nil }
+        return String(text[range])
+    }
+
+    /// Result of one full parse of a file with no early title, cached by path + mtime + size.
+    private struct Parsed {
+        let mtime: Date
+        let size: Int
+        let healthy: Bool
+        let title: String?
+    }
+    private var parsedCache: [String: Parsed] = [:]
+    private let cacheLock = NSLock()
+    private static let maxCachedFiles = 500
+
+    private static func stat(_ url: URL) -> (size: Int, mtime: Date)? {
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path) else { return nil }
+        return ((attrs[.size] as? NSNumber)?.intValue ?? 0, (attrs[.modificationDate] as? Date) ?? .distantPast)
+    }
+
+    /// Parses a file (4 MB or smaller) once and caches whether it is a JSON object and its top-level
+    /// title. An unchanged file (same mtime and size) is not read again. Safe from any thread.
+    private func parsed(_ url: URL, handle: FileHandle, size: Int) -> Parsed? {
+        guard let st = Self.stat(url), st.size == size else { return nil }
+        cacheLock.lock()
+        let hit = parsedCache[url.path]
+        cacheLock.unlock()
+        if let hit, hit.mtime == st.mtime, hit.size == st.size { return hit }
+        try? handle.seek(toOffset: 0)
+        guard let all = try? handle.readToEnd() else { return nil }
+        let object = (try? JSONSerialization.jsonObject(with: all)) as? [String: Any]
+        let result = Parsed(mtime: st.mtime, size: st.size, healthy: object != nil, title: object?["title"] as? String)
+        cacheLock.lock()
+        if parsedCache.count >= Self.maxCachedFiles { parsedCache.removeAll() }
+        parsedCache[url.path] = result
+        cacheLock.unlock()
+        return result
+    }
+
+    private static func isHealthy(_ url: URL, using titles: ChatTitles) -> Bool {
         guard let handle = FileHandle(forReadingAtPath: url.path) else { return false }
         defer { try? handle.close() }
         guard let head = try? handle.read(upToCount: 16 * 1024), !head.isEmpty else { return false }
-        // Fast path: a title in the first 16 KB is the normal case.
-        if String(decoding: head, as: UTF8.self).range(of: #""title":"((?:[^"\\]|\\.)*)""#, options: .regularExpression) != nil { return true }
-        let size = ((try? FileManager.default.attributesOfItem(atPath: url.path))?[.size] as? NSNumber)?.intValue ?? 0
-        if size > maxParseBytes {
-            return head.first(where: { $0 != 0x20 && $0 != 0x0A && $0 != 0x0D && $0 != 0x09 }) == UInt8(ascii: "{")
+        let size = stat(url)?.size ?? 0
+        // A title in the first 16 KB is the normal case, but it only proves a title exists, not that
+        // the file is whole: a file cut off after its title would still match. So it still has to end like an object.
+        if earlyTitleLiteral(head) != nil || size > maxParseBytes {
+            return looksLikeObject(handle, head: head, size: size)
         }
-        try? handle.seek(toOffset: 0)
-        guard let all = try? handle.readToEnd() else { return false }
-        return (try? JSONSerialization.jsonObject(with: all)) is [String: Any]
+        return titles.parsed(url, handle: handle, size: size)?.healthy ?? false
     }
 
     private func allFiles() -> [URL] {
@@ -992,11 +1046,18 @@ final class ChatTitles: @unchecked Sendable {
         paths[id] = url
         defer { try? handle.close() }
         guard let head = try? handle.read(upToCount: 16 * 1024) else { return nil }
-        let text = String(decoding: head, as: UTF8.self)
-        guard let range = text.range(of: #""title":"((?:[^"\\]|\\.)*)""#, options: .regularExpression) else { return nil }
-        let literal = Data(text[range].dropFirst(8).utf8)  // the quoted JSON string after "title":
-        guard let title = (try? JSONSerialization.jsonObject(with: literal, options: .fragmentsAllowed)) as? String
-        else { return nil }
+        let title: String
+        if let matched = Self.earlyTitleLiteral(head) {
+            let literal = Data(matched.dropFirst(8).utf8)  // the quoted JSON string after "title":
+            guard let t = (try? JSONSerialization.jsonObject(with: literal, options: .fragmentsAllowed)) as? String
+            else { return nil }
+            title = t
+        } else {
+            // Title past the first 16 KB: parse the file once (cached) when it is small enough.
+            guard let st = Self.stat(url), st.size <= Self.maxParseBytes,
+                  let t = parsed(url, handle: handle, size: st.size)?.title else { return nil }
+            title = t
+        }
         let line = Store.oneLine(title, 60)
         return line.isEmpty ? nil : line
     }
