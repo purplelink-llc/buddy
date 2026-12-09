@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.13.2
+
+### Fixed
+- **Continue when the chat will not open.** If Buddy's second attempt to open the chat fails, it now stops, shows the orange "couldn't open that chat" line and types nothing. Before, the result of that second attempt was ignored, so it could keep looking for a message box in whichever chat was in front.
+- **Cut-off chat files.** A chat file now has to end with a closing brace to count as readable, whatever its size and even when its title appears early in the file. A file cut off mid-write no longer passes as healthy.
+- **Late chat titles.** A chat title stored after the first 16 KB of a chat file (files up to 4 MB) now shows instead of the folder name. Buddy parses such a file once and remembers the result until the file changes.
+- **Continue now says why.** When Continue now sends nothing, the status line says why ("Couldn't continue: ...") instead of only "Continued 0 of N".
+
+### Added
+- **Last Continue in Copy Diagnostics.** Copy Diagnostics now ends with a "Last Continue:" line giving the outcome as one word and the time. It never includes chat titles, paths or reasons.
+
+### Tests
+- Added a check that focus returns to the previous app, and nothing is typed, when Auto cannot open a chat.
+
 ## 0.13.1
 
 ### Fixed
