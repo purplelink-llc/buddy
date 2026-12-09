@@ -3,13 +3,13 @@
   <channel>
     <title>Buddy</title>
     <item>
-      <title>Buddy 0.13.1</title>
-      <pubDate>Wed, 25 Nov 2026 10:27:36 -0500</pubDate>
-      <sparkle:version>20</sparkle:version>
-      <sparkle:shortVersionString>0.13.1</sparkle:shortVersionString>
+      <title>Buddy 0.13.2</title>
+      <pubDate>Wed, 09 Dec 2026 10:41:47 -0500</pubDate>
+      <sparkle:version>21</sparkle:version>
+      <sparkle:shortVersionString>0.13.2</sparkle:shortVersionString>
       <sparkle:minimumSystemVersion>14.0</sparkle:minimumSystemVersion>
-      <sparkle:releaseNotesLink>https://github.com/purplelink-llc/buddy/releases/tag/v0.13.1</sparkle:releaseNotesLink>
-      <enclosure url="https://github.com/purplelink-llc/buddy/releases/download/v0.13.1/Buddy.zip" sparkle:edSignature="PlvOYP/28lDg/Q/C22r+1DwSUjQ7ec9tnyBurHD1ZTDhOH/pMPfB7BjUaEqVfNR0TV9IVE+dmDsufQyt6EezDA==" length="3282494" type="application/octet-stream"/>
+      <sparkle:releaseNotesLink>https://github.com/purplelink-llc/buddy/releases/tag/v0.13.2</sparkle:releaseNotesLink>
+      <enclosure url="https://github.com/purplelink-llc/buddy/releases/download/v0.13.2/Buddy.zip" sparkle:edSignature="63qNttsqPkCpY5cX1Y2zKWJWnhOKm4wY/C8ZN54ZDIBeiaPaZ6xvdww6b6MRlBYjEx/6dnZf/5pOhqHoChc7AQ==" length="3286809" type="application/octet-stream"/>
     </item>
   </channel>
 </rss>
