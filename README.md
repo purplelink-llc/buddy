@@ -85,6 +85,8 @@ Some limits remain. Buddy cannot tell when a link opens the wrong chat. Accessib
 
 Right-click Buddy, choose **Settings…**, and click **Disconnect** next to Hook. Then quit Buddy and delete `/Applications/Buddy.app`. Disconnecting removes Buddy's hook entries and `~/.claude/hooks/buddy-hook`, and it leaves your other hooks alone.
 
+Related: [Legroom](https://purplelink.llc/legroom/?utm_source=github&utm_medium=referral&utm_campaign=hub-buddy-readme&utm_content=buddy-readme-github-261209), also from Purplelink, shows free disk space in the menu bar and cleans the developer caches and old build folders in code projects that you choose. Free 7-day trial, then $9.99 once.
+
 ## License
 
 MIT. See [LICENSE](LICENSE).
