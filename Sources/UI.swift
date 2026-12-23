@@ -49,13 +49,11 @@ final class UIState: ObservableObject {
         didSet { listStateChanged() }
     }
     /// Whether Buddy may type into other apps. Checked at launch and each time the list opens
-    /// (hover, auto-open for a waiting session, setup banner); no polling.
+    /// (hover, auto-open for a waiting session, setup banner), then every 2 s while it stays open.
     @Published private(set) var accessibilityTrusted: Bool
-    private var axMonitor = AccessibilityMonitor(check: { Continuer.canType })
+    private let axWatcher = AccessibilityWatcher(check: { Continuer.canType })
     func refreshAccessibility() { listStateChanged() }
-    private func listStateChanged() {
-        if axMonitor.update(open: expanded) { accessibilityTrusted = axMonitor.trusted }
-    }
+    private func listStateChanged() { axWatcher.update(open: expanded) }
     var accessibilityNotice: AccessibilityNotice? {
         AccessibilityNotice.needed(autoOn: store.autoContinueOn, continueNow: store.limitHasReset,
                                    trusted: accessibilityTrusted)
@@ -66,7 +64,11 @@ final class UIState: ObservableObject {
     init(store: Store, geometry: NotchGeometry) {
         self.store = store
         self.geometry = geometry
-        self.accessibilityTrusted = axMonitor.trusted
+        self.accessibilityTrusted = axWatcher.trusted
+        axWatcher.onChange = { [weak self] in
+            guard let self else { return }
+            self.accessibilityTrusted = self.axWatcher.trusted
+        }
         forward = store.objectWillChange.sink { [weak self] in
             self?.objectWillChange.send()
             // The store changes just before `expanded` does; look once it has settled.

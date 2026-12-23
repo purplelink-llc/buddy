@@ -929,12 +929,29 @@ final class ChatTitles: @unchecked Sendable {
     private var loggedUnreadable = false
     private let logLock = NSLock()
     private let note: (String) -> Void
+    private let recheckDelay: TimeInterval
+    private let now: () -> Date
+    private let waiter: (TimeInterval) -> Void
+    private let parseLimit: Int
+
+    /// A chat file changed within this many seconds may be caught mid-save.
+    static let midSaveWindow: TimeInterval = 3
+    /// How long to wait before looking again at a recently changed file that failed the check.
+    static let midSaveRecheckDelay: TimeInterval = 1
 
     init(root: URL = FileManager.default.homeDirectoryForCurrentUser
         .appendingPathComponent("Library/Application Support/Claude/claude-code-sessions", isDirectory: true),
-         note: @escaping (String) -> Void = { Log.note($0) }) {
+         note: @escaping (String) -> Void = { Log.note($0) },
+         recheckDelay: TimeInterval = ChatTitles.midSaveRecheckDelay,
+         now: @escaping () -> Date = { Date() },
+         waiter: @escaping (TimeInterval) -> Void = { Thread.sleep(forTimeInterval: $0) },
+         parseLimit: Int = ChatTitles.maxParseBytes) {
+        self.parseLimit = parseLimit
         self.root = root
         self.note = note
+        self.recheckDelay = recheckDelay
+        self.now = now
+        self.waiter = waiter
     }
 
     /// True when chat files exist but none is usable. A file is healthy when it is a JSON object:
@@ -944,7 +961,19 @@ final class ChatTitles: @unchecked Sendable {
     func filesUnreadable() -> Bool {
         let files = allFiles()
         guard !files.isEmpty else { return false }
-        if files.contains(where: { Self.isHealthy($0, using: self) }) { return false }
+        let failed = files.filter { !Self.isHealthy($0, using: self) }
+        if failed.count < files.count { return false }
+        // A file saved in the last few seconds may be caught mid-write: look at those once more
+        // after a short pause. Older failures are unreadable at once. This sleeps, so it runs
+        // only off the main thread in the app.
+        let recent = failed.filter { url in
+            guard let m = Self.stat(url)?.mtime else { return false }
+            return now().timeIntervalSince(m) < Self.midSaveWindow
+        }
+        if !recent.isEmpty {
+            self.waiter(recheckDelay)
+            if recent.contains(where: { Self.isHealthy($0, using: self) }) { return false }
+        }
         logLock.lock()
         let first = !loggedUnreadable
         loggedUnreadable = true
@@ -1014,6 +1043,99 @@ final class ChatTitles: @unchecked Sendable {
         return result
     }
 
+    // MARK: Big-file title scan
+
+    /// Most bytes a streaming title scan reads from one file.
+    static let maxScanBytes = 32 * 1024 * 1024
+    private static let scanChunk = 64 * 1024
+    private var scanCache: [String: (mtime: Date, size: Int, title: String?)] = [:]
+
+    private func scannedTitle(_ url: URL, handle: FileHandle, stat st: (size: Int, mtime: Date)) -> String? {
+        cacheLock.lock()
+        let hit = scanCache[url.path]
+        cacheLock.unlock()
+        if let hit, hit.mtime == st.mtime, hit.size == st.size { return hit.title }
+        let title = Self.scanTopLevelTitle(handle, size: st.size)
+        cacheLock.lock()
+        if scanCache.count >= Self.maxCachedFiles { scanCache.removeAll() }
+        scanCache[url.path] = (st.mtime, st.size, title)
+        cacheLock.unlock()
+        return title
+    }
+
+    /// Streams the file in chunks and returns the value of the top-level `"title"` key. Tracks
+    /// brace and bracket depth plus string and escape state, so a nested `title` or title text
+    /// inside a string value is never taken. Never loads the whole file; gives up at
+    /// `maxScanBytes`, at a non-string title, or at a title longer than 8 KB.
+    static func scanTopLevelTitle(_ handle: FileHandle, size: Int) -> String? {
+        let quote = UInt8(ascii: "\""), slash = UInt8(ascii: "\\")
+        let want = Array("title".utf8)
+        var depth = 0
+        var inString = false, escaped = false
+        var isKey = false          // current string is a key of the top-level object
+        var expectKey = false      // at depth 1, the next string is a key
+        var key: [UInt8] = []
+        var keyOverflow = false
+        var afterTitleKey = false  // saw "title" and are waiting for ':' then the value
+        var sawColon = false
+        var capturing = false      // inside the title value string
+        var value: [UInt8] = [quote]
+        var read = 0
+        try? handle.seek(toOffset: 0)
+        while read < min(size, maxScanBytes) {
+            guard let chunk = try? handle.read(upToCount: scanChunk), !chunk.isEmpty else { return nil }
+            read += chunk.count
+            for b in chunk {
+                if inString {
+                    if capturing {
+                        value.append(b)
+                        if value.count > 8192 { return nil }
+                    }
+                    if escaped { escaped = false; if isKey { key.append(b) }; continue }
+                    if b == slash { escaped = true; if isKey { keyOverflow = true }; continue }
+                    if b == quote {
+                        inString = false
+                        if capturing {
+                            return (try? JSONSerialization.jsonObject(with: Data(value), options: .fragmentsAllowed)) as? String
+                        }
+                        if isKey { afterTitleKey = !keyOverflow && key == want; sawColon = false }
+                        isKey = false
+                        continue
+                    }
+                    if isKey { if key.count < 16 { key.append(b) } else { keyOverflow = true } }
+                    continue
+                }
+                switch b {
+                case quote:
+                    if afterTitleKey && sawColon && depth == 1 { capturing = true; inString = true; continue }
+                    inString = true
+                    isKey = depth == 1 && expectKey
+                    if isKey { key = []; keyOverflow = false; expectKey = false }
+                    afterTitleKey = false
+                case UInt8(ascii: "{"), UInt8(ascii: "["):
+                    if afterTitleKey && sawColon { return nil }
+                    depth += 1
+                    expectKey = depth == 1 && b == UInt8(ascii: "{")
+                case UInt8(ascii: "}"), UInt8(ascii: "]"):
+                    if afterTitleKey && sawColon { return nil }
+                    depth -= 1
+                    if depth <= 0 { return nil }
+                    expectKey = false
+                case UInt8(ascii: ","):
+                    if afterTitleKey && sawColon { return nil }
+                    expectKey = depth == 1
+                case UInt8(ascii: ":"):
+                    if afterTitleKey { sawColon = true }
+                case 0x20, 0x0A, 0x0D, 0x09:
+                    break
+                default:
+                    if afterTitleKey && sawColon { return nil }  // title is not a string
+                }
+            }
+        }
+        return nil
+    }
+
     private static func isHealthy(_ url: URL, using titles: ChatTitles) -> Bool {
         guard let handle = FileHandle(forReadingAtPath: url.path) else { return false }
         defer { try? handle.close() }
@@ -1021,7 +1143,7 @@ final class ChatTitles: @unchecked Sendable {
         let size = stat(url)?.size ?? 0
         // A title in the first 16 KB is the normal case, but it only proves a title exists, not that
         // the file is whole: a file cut off after its title would still match. So it still has to end like an object.
-        if earlyTitleLiteral(head) != nil || size > maxParseBytes {
+        if earlyTitleLiteral(head) != nil || size > titles.parseLimit {
             return looksLikeObject(handle, head: head, size: size)
         }
         return titles.parsed(url, handle: handle, size: size)?.healthy ?? false
@@ -1054,8 +1176,12 @@ final class ChatTitles: @unchecked Sendable {
             title = t
         } else {
             // Title past the first 16 KB: parse the file once (cached) when it is small enough.
-            guard let st = Self.stat(url), st.size <= Self.maxParseBytes,
-                  let t = parsed(url, handle: handle, size: st.size)?.title else { return nil }
+            // Bigger files are scanned in chunks for the top-level key only (also cached).
+            guard let st = Self.stat(url) else { return nil }
+            let found = st.size <= parseLimit
+                ? parsed(url, handle: handle, size: st.size)?.title
+                : scannedTitle(url, handle: handle, stat: st)
+            guard let t = found else { return nil }
             title = t
         }
         let line = Store.oneLine(title, 60)

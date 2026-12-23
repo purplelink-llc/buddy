@@ -368,7 +368,17 @@ func continueTests() async {
     expect(Continuer.skipMessage(for: "sent") == nil && Continuer.skipMessage(for: "sent (not confirmed)") == nil, "skip message: none for a send")
     expect(Continuer.skipMessage(for: "skipped: the Claude app is not in front") == "Couldn't continue: the Claude app was not in front", "skip message: not in front")
     expect(Continuer.skipMessage(for: "skipped: couldn't open that chat") == "Couldn't continue: couldn't open that chat", "skip message: open failed")
-    expect(Continuer.skipMessage(for: "skipped: keys did not reach the chat's message box") == "Couldn't continue: Buddy couldn't type into the chat's message box", "skip message: other skips")
+    expect(Continuer.skipMessage(for: "skipped: keys did not reach the chat's message box") == "Couldn't continue: couldn't type into the chat's message box", "skip message: other skips")
+    let skipOutcomes = ["skipped", "skipped: the Claude app is not in front", "skipped: couldn't open that chat", "skipped: screen locked",
+                        "skipped: you were typing", "skipped: no Prompt box appeared", "skipped: the chat's message box has unsent text",
+                        "skipped: sending was not confirmed", "skipped: could not put the cursor in the chat's message box",
+                        "skipped: keys did not reach the chat's message box", "skipped: the text did not land in the chat's message box",
+                        "skipped: could not clear an earlier draft"]
+    for outcome in skipOutcomes {
+        let message = Continuer.skipMessage(for: outcome) ?? ""
+        expect(!message.isEmpty && message.hasPrefix("Couldn't continue:") && message.count <= Continuer.skipMessageMaxLength,
+               "skip message fits two lines: \(outcome) -> \(message.count) chars")
+    }
     for manual in [true, false] {
         box = setUp()
         fake.chats = [:]

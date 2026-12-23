@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.13.3
+
+### Fixed
+- **Continue status line.** The status line now wraps to two lines and shows the full text in a tooltip on hover, so a "Couldn't continue: ..." reason is no longer cut off. The catch-all reason is shortened to 60 characters.
+- **Accessibility notice stays current.** While the list is open, Buddy re-reads the Accessibility permission every 2 seconds (and only while it is open), so granting or revoking it updates the orange line without reopening the list.
+- **Chat files caught mid-save.** A chat file modified in the last 3 seconds that fails the health check is checked once more after 1 second before it counts as unreadable.
+- **Titles in large chat files.** A chat file over 4 MB with no title in its first 16 KB now gets its top-level title from a streaming scan. Nested "title" keys are ignored, the scan stops at 32 MB, and the result is cached by modification time and size.
+
+### Changed
+- **Copy Diagnostics.** It now includes the macOS version line, next to the Buddy version and build. It still has no paths, titles or user names.
+
 ## 0.13.2
 
 ### Fixed
