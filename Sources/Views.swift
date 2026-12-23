@@ -359,8 +359,10 @@ struct PillView: View {
                 } else {
                     Text("Usage limit has reset").font(.system(size: 12, weight: .semibold))
                 }
-                Text(store.continueStatus ?? bannerDetail(chats: chats))
-                    .font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(1)
+                let status = store.continueStatus ?? bannerDetail(chats: chats)
+                Text(status)
+                    .font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(2).fixedSize(horizontal: false, vertical: true)
+                    .help(status)
             }
             Spacer(minLength: 4)
             if store.limitHasReset {

@@ -55,7 +55,7 @@ struct StatusSummary: Equatable {
                             lastContinue: (word: String, at: Date)? = nil) -> String {
         let summary = build(hookHealth: hookHealth, appVersion: appVersion, lastEvent: lastEvent, now: now,
                             accessibilityGranted: accessibilityGranted, exactUsageOn: exactUsageOn, usage: usage)
-        var lines = ["Buddy diagnostics", "App: \(appVersion) (\(appBuild))", "macOS: \(macOS)", "Hardware: \(arch)"]
+        var lines = ["Buddy diagnostics", "App: \(appVersion) (\(appBuild))", macOS, "Hardware: \(arch)"]
         for row in summary.rows {
             let value = row.label == "Exact usage" ? usageRow(exactUsageOn: exactUsageOn, usage: usage, includeNote: false).value : row.value
             lines.append("\(row.label): \(value)")
@@ -63,6 +63,11 @@ struct StatusSummary: Equatable {
         lines.append("Chat titles: \(chatTitlesUnavailable ? "unavailable" : "available")")
         lines.append(lastContinueLine(lastContinue))
         return lines.joined(separator: "\n")
+    }
+
+    /// "macOS 26.2.0": the numeric system version only, passed into `diagnostics` as `macOS`.
+    static func macOSLine(_ v: OperatingSystemVersion) -> String {
+        "macOS \(v.majorVersion).\(v.minorVersion).\(v.patchVersion)"
     }
 
     /// The outcome word for the diagnostics line. Only a fixed category ever leaves here, never
@@ -111,7 +116,7 @@ struct StatusSummary: Equatable {
 
 /// Remembers whether Buddy may type into other apps. Trust is read once at launch and again each
 /// time the list goes from closed to open, however it opens (hover, a waiting session, setup).
-/// No polling. The check is injected so tests never call the real permission API.
+/// While it stays open, `AccessibilityWatcher` re-reads it every couple of seconds. The check is injected so tests never call the real permission API.
 struct AccessibilityMonitor {
     private(set) var trusted: Bool
     private var wasOpen = false
@@ -133,5 +138,61 @@ struct AccessibilityMonitor {
         guard now != trusted else { return false }
         trusted = now
         return true
+    }
+
+    /// Re-reads the permission now (a poll tick while the list is open).
+    /// Returns true when the trust value changed.
+    @discardableResult
+    mutating func poll() -> Bool {
+        let now = check()
+        guard now != trusted else { return false }
+        trusted = now
+        return true
+    }
+}
+
+/// Keeps `AccessibilityMonitor` fresh: reads on open, then every `interval` seconds, and only
+/// while the list is open (the timer is gone when it closes). It touches the permission state
+/// alone; a running Continue's status text is never written from here.
+@MainActor
+final class AccessibilityWatcher {
+    private var monitor: AccessibilityMonitor
+    private var open = false
+    private var timer: Timer?
+    private let interval: TimeInterval
+    /// Called after the trust value changes.
+    var onChange: (() -> Void)?
+
+    init(interval: TimeInterval = 2, check: @escaping () -> Bool) {
+        self.interval = interval
+        self.monitor = AccessibilityMonitor(check: check)
+    }
+    deinit { timer?.invalidate() }
+
+    var trusted: Bool { monitor.trusted }
+    var isPolling: Bool { timer != nil }
+
+    /// Call with the list's current open state whenever it may have changed.
+    func update(open now: Bool) {
+        let changed = monitor.update(open: now)
+        if now != open {
+            open = now
+            timer?.invalidate()
+            timer = nil
+            if now {
+                let t = Timer(timeInterval: interval, repeats: true) { [weak self] _ in
+                    MainActor.assumeIsolated { self?.tick() }
+                }
+                RunLoop.main.add(t, forMode: .common)
+                timer = t
+            }
+        }
+        if changed { onChange?() }
+    }
+
+    /// One poll. Does nothing when the list is closed.
+    func tick() {
+        guard open else { return }
+        if monitor.poll() { onChange?() }
     }
 }

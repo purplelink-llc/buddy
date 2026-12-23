@@ -248,7 +248,10 @@ final class Continuer {
         if store.continueStatus == summary { store.continueStatus = nil }
     }
 
-    /// A plain one-line reason for a skipped Continue outcome, or nil when it was not skipped.
+    /// Longest skip message that fits the status line's two lines in the narrowest notch.
+    static let skipMessageMaxLength = 60
+
+    /// A plain short reason for a skipped Continue outcome, or nil when it was not skipped.
     static func skipMessage(for outcome: String) -> String? {
         guard outcome.hasPrefix("skipped") else { return nil }
         let reason: String
@@ -260,7 +263,7 @@ final class Continuer {
         case "skipped: no Prompt box appeared": reason = "the chat's message box did not appear"
         case "skipped: the chat's message box has unsent text": reason = "the chat's message box has unsent text"
         case "skipped: sending was not confirmed": reason = "sending was not confirmed"
-        default: reason = "Buddy couldn't type into the chat's message box"
+        default: reason = "couldn't type into the chat's message box"
         }
         return "Couldn't continue: \(reason)"
     }

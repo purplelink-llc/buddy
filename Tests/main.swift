@@ -107,54 +107,76 @@ MainActor.assumeIsolated {
         return d
     }
     var ctLogs: [String] = []
-    let none = ChatTitles(root: ctRoot.appendingPathComponent("none"), note: { ctLogs.append($0) })
+    let none = ChatTitles(root: ctRoot.appendingPathComponent("none"), note: { ctLogs.append($0) }, waiter: { _ in })
     expect(!none.filesUnreadable() && ctLogs.isEmpty, "no chat files: no notice, no log")
     let allBad = ctDir("bad")
     try! Data("{oops".utf8).write(to: allBad.appendingPathComponent("local_b1.json"))
     try! Data(#"["not","an","object"]"#.utf8).write(to: allBad.appendingPathComponent("local_b2.json"))
-    let badTitles = ChatTitles(root: ctRoot.appendingPathComponent("bad"), note: { ctLogs.append($0) })
+    let badTitles = ChatTitles(root: ctRoot.appendingPathComponent("bad"), note: { ctLogs.append($0) }, waiter: { _ in })
     expect(badTitles.filesUnreadable(), "all malformed: notice")
     expect(badTitles.filesUnreadable() && badTitles.filesUnreadable() && ctLogs.count == 1, "logged once per launch, got \(ctLogs.count)")
     let mixed = ctDir("mixed")
     try! Data("{oops".utf8).write(to: mixed.appendingPathComponent("local_m1.json"))
     try! Data(#"{"sessionId":"local_m2","title":"Fine"}"#.utf8).write(to: mixed.appendingPathComponent("local_m2.json"))
-    expect(!ChatTitles(root: ctRoot.appendingPathComponent("mixed"), note: { ctLogs.append($0) }).filesUnreadable(), "one good file: no notice")
+    expect(!ChatTitles(root: ctRoot.appendingPathComponent("mixed"), note: { ctLogs.append($0) }, waiter: { _ in }).filesUnreadable(), "one good file: no notice")
     // (a) valid file whose title sits after 16 KB, (b) valid file with no title key, (d) small titled file.
     let lateRoot = ctDir("late")
     let lateFill = String(repeating: "y", count: 40_000)
     try! Data(#"{"sessionId":"local_l1","big":"\#(lateFill)","title":"Late"}"#.utf8).write(to: lateRoot.appendingPathComponent("local_l1.json"))
-    expect(!ChatTitles(root: ctRoot.appendingPathComponent("late"), note: { ctLogs.append($0) }).filesUnreadable(), "title after 16 KB: healthy")
+    expect(!ChatTitles(root: ctRoot.appendingPathComponent("late"), note: { ctLogs.append($0) }, waiter: { _ in }).filesUnreadable(), "title after 16 KB: healthy")
     let noKey = ctDir("nokey")
     try! Data(#"{"sessionId":"local_n1","cwd":"/p"}"#.utf8).write(to: noKey.appendingPathComponent("local_n1.json"))
-    expect(!ChatTitles(root: ctRoot.appendingPathComponent("nokey"), note: { ctLogs.append($0) }).filesUnreadable(), "no title key: healthy")
+    expect(!ChatTitles(root: ctRoot.appendingPathComponent("nokey"), note: { ctLogs.append($0) }, waiter: { _ in }).filesUnreadable(), "no title key: healthy")
     let small = ctDir("small")
     try! Data(#"{"sessionId":"local_s1","title":"Hi"}"#.utf8).write(to: small.appendingPathComponent("local_s1.json"))
-    expect(!ChatTitles(root: ctRoot.appendingPathComponent("small"), note: { ctLogs.append($0) }).filesUnreadable(), "small titled file: healthy")
+    expect(!ChatTitles(root: ctRoot.appendingPathComponent("small"), note: { ctLogs.append($0) }, waiter: { _ in }).filesUnreadable(), "small titled file: healthy")
     // (c) truncated JSON with no title in the head is malformed.
     let trunc = ctDir("trunc")
     try! Data(#"{"sessionId":"local_t1","big":"\#(lateFill)"#.utf8).write(to: trunc.appendingPathComponent("local_t1.json"))
-    expect(ChatTitles(root: ctRoot.appendingPathComponent("trunc"), note: { ctLogs.append($0) }).filesUnreadable(), "malformed large file: notice")
+    expect(ChatTitles(root: ctRoot.appendingPathComponent("trunc"), note: { ctLogs.append($0) }, waiter: { _ in }).filesUnreadable(), "malformed large file: notice")
     // Over 4 MB the file is not parsed: it is healthy only if it starts with { and ends with }
     // (ignoring whitespace), so one cut off mid-write is not. No title key in the first 16 KB.
     let hugeFill = String(repeating: "z", count: ChatTitles.maxParseBytes + 1024)
     let cutOff = ctDir("cutoff")
     try! Data(#"{"sessionId":"local_c1","big":"\#(hugeFill)"#.utf8).write(to: cutOff.appendingPathComponent("local_c1.json"))
-    expect(ChatTitles(root: ctRoot.appendingPathComponent("cutoff"), note: { ctLogs.append($0) }).filesUnreadable(), "over 4 MB, cut off mid-write: notice")
+    expect(ChatTitles(root: ctRoot.appendingPathComponent("cutoff"), note: { ctLogs.append($0) }, waiter: { _ in }).filesUnreadable(), "over 4 MB, cut off mid-write: notice")
     let whole = ctDir("whole")
     try! Data("{\"sessionId\":\"local_w1\",\"big\":\"\(hugeFill)\"}\n \r\n\t ".utf8).write(to: whole.appendingPathComponent("local_w1.json"))
-    expect(!ChatTitles(root: ctRoot.appendingPathComponent("whole"), note: { ctLogs.append($0) }).filesUnreadable(), "over 4 MB, complete with trailing whitespace: healthy")
+    expect(!ChatTitles(root: ctRoot.appendingPathComponent("whole"), note: { ctLogs.append($0) }, waiter: { _ in }).filesUnreadable(), "over 4 MB, complete with trailing whitespace: healthy")
     // An early title proves a title exists, not that the file is whole (small and large files alike).
     let earlyCut = ctDir("earlycut")
     try! Data(#"{"sessionId":"local_e1","title":"Early","big":"\#(lateFill)"#.utf8).write(to: earlyCut.appendingPathComponent("local_e1.json"))
-    expect(ChatTitles(root: ctRoot.appendingPathComponent("earlycut"), note: { ctLogs.append($0) }).filesUnreadable(), "early title, file cut off: notice")
+    expect(ChatTitles(root: ctRoot.appendingPathComponent("earlycut"), note: { ctLogs.append($0) }, waiter: { _ in }).filesUnreadable(), "early title, file cut off: notice")
     let earlyWhole = ctDir("earlywhole")
     try! Data("{\"sessionId\":\"local_e2\",\"title\":\"Early\",\"big\":\"\(lateFill)\"}\n".utf8).write(to: earlyWhole.appendingPathComponent("local_e2.json"))
-    expect(!ChatTitles(root: ctRoot.appendingPathComponent("earlywhole"), note: { ctLogs.append($0) }).filesUnreadable(), "early title, file complete: healthy")
+    expect(!ChatTitles(root: ctRoot.appendingPathComponent("earlywhole"), note: { ctLogs.append($0) }, waiter: { _ in }).filesUnreadable(), "early title, file complete: healthy")
+    // Mid-save grace: a file changed within the last few seconds that fails is looked at once more.
+    var pauses: [TimeInterval] = []
+    let msFull = #"{"sessionId":"local_ms1","title":"Saved"}"#
+    let ms = ctDir("midsave")
+    let msFile = ms.appendingPathComponent("local_ms1.json")
+    try! Data(#"{"sessionId":"local_ms1","tit"#.utf8).write(to: msFile)
+    let msTitles = ChatTitles(root: ctRoot.appendingPathComponent("midsave"), note: { ctLogs.append($0) },
+                              waiter: { pauses.append($0); try! Data(msFull.utf8).write(to: msFile) })
+    expect(!msTitles.filesUnreadable() && pauses == [ChatTitles.midSaveRecheckDelay], "fresh cut-off file completed before the re-check: not unreadable, one pause")
+    let ms2 = ctDir("midsave2")
+    try! Data(#"{"sessionId":"local_ms2","tit"#.utf8).write(to: ms2.appendingPathComponent("local_ms2.json"))
+    var pauses2 = 0
+    expect(ChatTitles(root: ctRoot.appendingPathComponent("midsave2"), note: { ctLogs.append($0) }, waiter: { _ in pauses2 += 1 }).filesUnreadable() && pauses2 == 1,
+           "fresh file that stays cut off: unreadable after exactly one re-check")
+    let ms3 = ctDir("midsave3")
+    let ms3File = ms3.appendingPathComponent("local_ms3.json")
+    try! Data(#"{"sessionId":"local_ms3","tit"#.utf8).write(to: ms3File)
+    try! FileManager.default.setAttributes([.modificationDate: Date().addingTimeInterval(-60)], ofItemAtPath: ms3File.path)
+    var pauses3 = 0
+    expect(ChatTitles(root: ctRoot.appendingPathComponent("midsave3"), note: { ctLogs.append($0) }, waiter: { _ in pauses3 += 1 }).filesUnreadable() && pauses3 == 0,
+           "old cut-off file: unreadable at once, no pause")
+
     // Late title (after 16 KB): read from a one-time parse, cached by path + mtime + size.
     let lt = ctDir("latetitle")
     let ltFile = lt.appendingPathComponent("local_lt1.json")
     try! Data(#"{"sessionId":"local_lt1","big":"\#(lateFill)","title":"Late one"}"#.utf8).write(to: ltFile)
-    let ltTitles = ChatTitles(root: ctRoot.appendingPathComponent("latetitle"), note: { ctLogs.append($0) })
+    let ltTitles = ChatTitles(root: ctRoot.appendingPathComponent("latetitle"), note: { ctLogs.append($0) }, waiter: { _ in })
     expect(ltTitles.title(for: "local_lt1") == "Late one", "late title (after 16 KB) is shown")
     expect(ltTitles.title(for: "local_lt1") == "Late one" && !ltTitles.filesUnreadable(), "late title again (cached) and healthy")
     try! Data(#"{"sessionId":"local_lt1","big":"\#(lateFill)","title":"Newer late title"}"#.utf8).write(to: ltFile)
@@ -164,8 +186,30 @@ MainActor.assumeIsolated {
     expect(ChatTitles(root: ctRoot.appendingPathComponent("notitle")).title(for: "local_nt1") == nil, "no title at all: still nil")
     let cutLate = ctDir("cutlate")
     try! Data(#"{"sessionId":"local_cl1","big":"\#(lateFill)","title":"Cut"#.utf8).write(to: cutLate.appendingPathComponent("local_cl1.json"))
-    let cutLateTitles = ChatTitles(root: ctRoot.appendingPathComponent("cutlate"), note: { ctLogs.append($0) })
+    let cutLateTitles = ChatTitles(root: ctRoot.appendingPathComponent("cutlate"), note: { ctLogs.append($0) }, waiter: { _ in })
     expect(cutLateTitles.title(for: "local_cl1") == nil && cutLateTitles.filesUnreadable(), "cut-off file with late title: no title, unhealthy")
+    // Big chats (over the parse limit): the top-level title is found by a streaming scan.
+    func bigTitle(_ name: String, _ json: String, limit: Int = ChatTitles.maxParseBytes) -> String? {
+        let d = ctDir(name)
+        try! Data(json.utf8).write(to: d.appendingPathComponent("local_\(name).json"))
+        return ChatTitles(root: ctRoot.appendingPathComponent(name), note: { _ in }, waiter: { _ in }, parseLimit: limit).title(for: "local_\(name)")
+    }
+    let realBig = String(repeating: "q", count: ChatTitles.maxParseBytes + 4096)
+    let bigFile = ctDir("bigreal").appendingPathComponent("local_bigreal.json")
+    try! Data(#"{"sessionId":"x","big":"\#(realBig)","messages":[{"title":"Nested late","text":"} ] {"}],"title":"Real big \u00e9"}"#.utf8).write(to: bigFile)
+    let bigTitles = ChatTitles(root: ctRoot.appendingPathComponent("bigreal"), note: { _ in }, waiter: { _ in })
+    expect(((try? FileManager.default.attributesOfItem(atPath: bigFile.path)[.size] as? Int) ?? 0) > ChatTitles.maxParseBytes, "big test file is over the real 4 MB limit")
+    expect(bigTitles.title(for: "local_bigreal") == "Real big \u{e9}", "over 4 MB: top-level title after the head is found (real path)")
+    expect(bigTitles.title(for: "local_bigreal") == "Real big \u{e9}" && !bigTitles.filesUnreadable(), "over 4 MB: title cached, file healthy")
+    try! Data(#"{"sessionId":"x","big":"\#(realBig)","title":"Edited big"}"#.utf8).write(to: bigFile)
+    expect(bigTitles.title(for: "local_bigreal") == "Edited big", "over 4 MB: edited file invalidates the scan cache")
+    let fill = String(repeating: "f", count: 40_000)
+    expect(bigTitle("bigs1", #"{"a":"\#(fill)","title":"Small limit"}"#, limit: 1000) == "Small limit", "streamed title across chunks (limit 1000)")
+    expect(bigTitle("bigs2", #"{"a":"\#(fill)","list":[{"title":"Nested"}],"o":{"title":"Deep"}}"#, limit: 1000) == nil, "nested titles only: none")
+    expect(bigTitle("bigs3", #"{"a":"\#(fill)","text":"x \"title\":\"In string\" y","n":"{{[","title":"Real"}"#, limit: 1000) == "Real", "title text and braces inside strings are ignored")
+    expect(bigTitle("bigs4", #"{"a":"\#(fill)","text":"\"title\":\"Only in string\""}"#, limit: 1000) == nil, "title only inside a string value: none")
+    expect(bigTitle("bigs5", #"{"a":"\#(fill)","title":42}"#, limit: 1000) == nil, "non-string title: none")
+    expect(bigTitle("bigs6", #"{"a":"\#(fill)","title" : "Spaced \" quote"}"#, limit: 1000) == "Spaced \" quote", "spaces and escapes in the title value")
     let ctStore = Store(defaults: defaults, sound: { _ in }, titles: badTitles)
     ctStore.refreshChatFilesHealth()
     expect(ctStore.chatTitlesUnavailable, "store shows the notice when all files are malformed")
@@ -173,7 +217,7 @@ MainActor.assumeIsolated {
     // Launch path: the check runs off the main thread, publishes on main, logs one line.
     var launchLogs: [String] = []
     var offMain: Bool?
-    let launchTitles = ChatTitles(root: ctRoot.appendingPathComponent("bad"), note: { _ in offMain = !Thread.isMainThread })
+    let launchTitles = ChatTitles(root: ctRoot.appendingPathComponent("bad"), note: { _ in offMain = !Thread.isMainThread }, waiter: { _ in })
     let launchStore = Store(defaults: defaults, sound: { _ in }, titles: launchTitles)
     expect(!launchStore.chatTitlesUnavailable, "launch store starts without the notice")
     var launchFinished = false
@@ -407,6 +451,30 @@ MainActor.assumeIsolated {
     expect(axMon.update(open: true) == true && axMon.trusted == false && axReads == 3, "ax monitor: reopening picks up a revoke")
     var axMon2 = AccessibilityMonitor(check: { true })
     expect(axMon2.trusted == true && axMon2.update(open: true) == false, "ax monitor: unchanged trust reports no change")
+    // MARK: Accessibility watcher: polls only while the list is open
+    var wTrust = false
+    var wReads = 0
+    var wChanges = 0
+    let watcher = AccessibilityWatcher(interval: 60, check: { wReads += 1; return wTrust })
+    watcher.onChange = { wChanges += 1 }
+    expect(!watcher.isPolling && !watcher.trusted, "ax watcher: no timer while closed")
+    wTrust = true
+    watcher.tick()
+    expect(wReads == 1 && !watcher.trusted, "ax watcher: a tick on a closed list does not read")
+    watcher.update(open: true)
+    expect(watcher.isPolling && watcher.trusted && wChanges == 1, "ax watcher: opening starts the timer and picks up a grant")
+    wTrust = false
+    watcher.tick()
+    expect(!watcher.trusted && wChanges == 2, "ax watcher: a tick picks up a revoke while open")
+    watcher.tick()
+    expect(wChanges == 2, "ax watcher: an unchanged tick reports nothing")
+    watcher.update(open: true)
+    expect(watcher.isPolling, "ax watcher: staying open keeps one timer")
+    watcher.update(open: false)
+    let readsClosed = wReads
+    wTrust = true
+    watcher.tick()
+    expect(!watcher.isPolling && wReads == readsClosed && !watcher.trusted, "ax watcher: closing stops the timer and reads stop")
     // MARK: Jump fallback message (decision is pure; nothing is opened)
     struct JumpFail: Error {}
     typealias JO = Jump.Outcome
@@ -1053,13 +1121,16 @@ do {
     leaky.note = "failed reading \(fixHome)/Projects/acme-internal-api: Quarterly payroll migration"
     let diag = StatusSummary.diagnostics(hookHealth: .healthy, appVersion: "0.12.0", appBuild: "34", lastEvent: now.addingTimeInterval(-180), now: now,
                                          accessibilityGranted: true, exactUsageOn: true, usage: leaky,
-                                         chatTitlesUnavailable: true, macOS: "Version 15.1", arch: "Apple silicon (arm64)")
+                                         chatTitlesUnavailable: true, macOS: StatusSummary.macOSLine(OperatingSystemVersion(majorVersion: 26, minorVersion: 2, patchVersion: 0)), arch: "Apple silicon (arm64)")
     for secret in secrets { expect(!diag.contains(secret), "diagnostics leaks \(secret)") }
     expect(!diag.contains(fixHome) && !diag.contains("/Users/"), "diagnostics has no home path")
-    for line in ["App: 0.12.0 (34)", "macOS: Version 15.1", "Hardware: Apple silicon (arm64)", "Hook: Connected (hook 0.12.0)",
+    for line in ["App: 0.12.0 (34)", "macOS 26.2.0", "Hardware: Apple silicon (arm64)", "Hook: Connected (hook 0.12.0)",
                  "Last event: 3 min ago", "Accessibility: Granted", "Exact usage: On, but unavailable", "Chat titles: unavailable"] {
         expect(diag.split(separator: "\n").contains { $0 == Substring(line) }, "diagnostics missing line \(line)")
     }
+    expect(diag.contains("Buddy diagnostics\nApp: 0.12.0 (34)\nmacOS 26.2.0\n"), "diagnostics names app version, build and macOS version")
+    expect(!diag.contains("Version 26") && !diag.contains("Build "), "diagnostics macOS line is the plain number")
+    expect(diag.split(separator: "\n").allSatisfy { !$0.contains(" /") && !$0.hasPrefix("/") && !$0.contains(NSUserName()) }, "diagnostics has no rooted path or user name")
     expect(diag.split(separator: "\n").contains { $0 == "Last Continue: none" }, "diagnostics: no Continue yet says none")
     // Last Continue: category word and time only, never the reason text, a title or a path.
     let leakyOutcome = "skipped: couldn't open \(fixHome)/Projects/acme-internal-api (Quarterly payroll migration)"
@@ -1067,7 +1138,7 @@ do {
     expect(word == "skipped" && StatusSummary.continueWord(for: "sent (not confirmed)") == "sent", "continue outcome word is a category")
     let diag2 = StatusSummary.diagnostics(hookHealth: .healthy, appVersion: "0.12.0", appBuild: "34", lastEvent: nil, now: now,
                                           accessibilityGranted: true, exactUsageOn: false, usage: nil,
-                                          chatTitlesUnavailable: false, macOS: "Version 15.1", arch: "x",
+                                          chatTitlesUnavailable: false, macOS: StatusSummary.macOSLine(OperatingSystemVersion(majorVersion: 26, minorVersion: 2, patchVersion: 0)), arch: "x",
                                           lastContinue: (word, now))
     let contLine = diag2.split(separator: "\n").first { $0.hasPrefix("Last Continue:") }.map(String.init) ?? ""
     expect(contLine.range(of: #"^Last Continue: skipped at \d\d:\d\d$"#, options: .regularExpression) != nil, "diagnostics: Last Continue has the word and a time (\(contLine))")

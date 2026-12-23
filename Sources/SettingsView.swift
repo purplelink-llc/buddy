@@ -216,7 +216,7 @@ struct SettingsView: View {
             lastEvent: store.lastEventAt, now: Date(), accessibilityGranted: Continuer.canType,
             exactUsageOn: store.exactUsageOn, usage: store.usage,
             chatTitlesUnavailable: store.chatTitlesUnavailable,
-            macOS: ProcessInfo.processInfo.operatingSystemVersionString, arch: arch,
+            macOS: StatusSummary.macOSLine(ProcessInfo.processInfo.operatingSystemVersion), arch: arch,
             lastContinue: Continuer.lastOutcome)
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(text, forType: .string)
