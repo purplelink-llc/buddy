@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.13.4
+
+### Security
+- Updated Sparkle, the component that checks for and installs updates, to version 2.11.1. It includes security fixes for how updates are unpacked and installed. Nothing else in Buddy has changed.
+
 ## 0.13.3
 
 ### Fixed

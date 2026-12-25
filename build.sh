@@ -16,8 +16,8 @@ FLAGS=(-O -swift-version 5 -target arm64-apple-macos14.0)
 APP=build/Buddy.app
 
 # Sparkle (auto-updates): the official release, checked against a pinned SHA-256.
-SPARKLE_VERSION=2.10.0
-SPARKLE_SHA256=c2bf58aa8387266ac179357b1415d6f2635f044da8be41042af32425dae6da0c
+SPARKLE_VERSION=2.11.1
+SPARKLE_SHA256=d1ab0b72bb04127d1bc3c530a65521a69399149c772d18937e4b5a18a73ade98
 SPARKLE="build/vendor/Sparkle-$SPARKLE_VERSION"
 if [ ! -d "$SPARKLE/Sparkle.framework" ]; then
   mkdir -p "$SPARKLE"
