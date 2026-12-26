@@ -2,7 +2,7 @@ import AppKit
 import SwiftUI
 import UserNotifications
 
-/// Buddy's small Settings window (right-click the pill, then Settings…).
+/// Buddy's small Settings window (Settings under the open list, or right-click the pill).
 struct SettingsView: View {
     @ObservedObject var store: Store
     @ObservedObject var ui: UIState
@@ -11,6 +11,16 @@ struct SettingsView: View {
     @State private var checkedAccount = false
     @State private var confirmSignOut = false
     @State private var notificationsDenied = false
+    @State private var confirmForget = false
+    @State private var tab: Tab
+    enum Tab { case general, usage, status }
+
+    /// Opens on the tab with something to fix, else on General.
+    init(store: Store, ui: UIState, tab: Tab? = nil) {
+        self.store = store
+        self.ui = ui
+        _tab = State(initialValue: tab ?? (ui.hookHealth == .healthy ? .general : .status))
+    }
 
     static let releasesURL = URL(string: "https://github.com/purplelink-llc/buddy/releases/latest")!
 
@@ -18,145 +28,147 @@ struct SettingsView: View {
         // Re-read permission and connection state while the window is open, so a change made
         // in System Settings shows up without reopening it.
         TimelineView(.periodic(from: .now, by: 2)) { _ in
-            Form {
-                statusSection
-                Section("General") {
-                    Toggle("Open at login", isOn: Binding(get: { LoginItem.enabled }, set: { LoginItem.enabled = $0 }))
-                    Toggle("Sound when a chat needs you", isOn: $store.soundForAttention)
-                    Toggle("Sound when a chat finishes", isOn: $store.soundForDone)
+            // A segmented picker, not a TabView: macOS moves a TabView's tabs into the title bar and cut the last one to "Status…".
+            VStack(spacing: 0) {
+                Picker("Settings", selection: $tab) {
+                    Text("General").tag(Tab.general)
+                    Text("Usage").tag(Tab.usage)
+                    Text("Status").tag(Tab.status)
                 }
-                Section {
-                    Toggle("Continue paused chats automatically", isOn: Binding(
-                        get: { store.autoContinueOn },
-                        set: { on in
-                            store.autoContinueOn = on
-                            if on, !Continuer.canType { Continuer.askToType() }
-                        }))
-                    Toggle("Keep the Mac awake until they continue", isOn: $store.keepAwakeOn)
-                        .disabled(!store.autoContinueOn)
-                } header: {
-                    Text("Usage limits")
-                } footer: {
-                    Text("About a minute after each chat's limit resets, Buddy types \"continue\" into it (up to three tries). It can't type into a locked Mac, so it retries when you unlock; keep awake stops the Mac idle-locking while chats wait.")
-                        .font(.caption).foregroundStyle(.secondary)
-                }
-                Section {
-                    Toggle("Retry chats when you're back online", isOn: $store.retryConnectionsOn)
-                } header: {
-                    Text("Dropped connections")
-                } footer: {
-                    Text("Buddy presses Try again (or types \"continue\") in a chat a dropped connection stopped, at most three times.")
-                        .font(.caption).foregroundStyle(.secondary)
-                }
-                Section {
-                    Toggle("Exact usage from Anthropic", isOn: $store.exactUsageOn)
-                    if store.exactUsageOn, checkedAccount, let account {
-                        LabeledContent("Account") {
-                            HStack {
-                                Text(account.orgName.map { "\(account.email) · \($0)" } ?? account.email)
-                                    .foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
-                                Menu("Change") {
-                                    Button("Switch Account…") { signIn(switching: true) }
-                                    Button("Sign Out…", role: .destructive) { confirmSignOut = true }
-                                }
-                                .fixedSize()
-                            }
-                        }
+                .pickerStyle(.segmented).labelsHidden().fixedSize()
+                switch tab {
+                case .general: Form {
+                    Section {
+                        Toggle("Open at login", isOn: Binding(get: { LoginItem.enabled }, set: { LoginItem.enabled = $0 }))
+                        Toggle("Sound when a chat needs you", isOn: $store.soundForAttention)
+                        Toggle("Sound when a chat finishes", isOn: $store.soundForDone)
                     }
-                    if let note = store.usage?.note {
-                        HStack(alignment: .firstTextBaseline) {
-                            Text(note).font(.caption).foregroundStyle(.orange)
-                            Spacer(minLength: 8)
-                            if store.usage?.needsSignIn == true {
-                                Button("Sign In…") { signIn(switching: false) }
-                                    .help("Opens Terminal to run claude auth login, which finishes in your browser")
-                            }
-                        }
-                    }
-                } header: {
-                    Text("Usage")
-                } footer: {
-                    Text("Off: an estimate from your chats on this Mac (≈). On: exact session and weekly usage from Anthropic, using Claude Code's sign-in. Besides the daily update check, this is Buddy's only network use.")
-                        .font(.caption).foregroundStyle(.secondary)
-                }
-                Section {
-                    LabeledContent("Usage habits") {
-                        if let data = store.habitData, data.learnedDays >= 21 {
-                            Text("Learned from \(Int(data.learnedDays)) days on this Mac")
-                        } else {
-                            Text("Learning: \(Int(store.habitData?.learnedDays ?? 0)) of 21 days")
-                        }
-                    }
-                    if let acc = store.habitData?.midWeekAccuracy {
-                        Text("Mid-week forecasts were off by \(Int(acc.points.rounded())) points on average (\(acc.weeks) week\(acc.weeks == 1 ? "" : "s")).")
+                    Section {
+                        Toggle("Continue chats paused by a usage limit", isOn: Binding(
+                            get: { store.autoContinueOn },
+                            set: { on in
+                                store.autoContinueOn = on
+                                if on, !Continuer.canType { Continuer.askToType() }
+                            }))
+                        Toggle("Keep the Mac awake until they continue", isOn: $store.keepAwakeOn)
+                            .disabled(!store.autoContinueOn)
+                    } header: {
+                        Text("Usage limits")
+                    } footer: {
+                        Text("About a minute after the limit resets, Buddy types \"continue\" into each paused chat, up to three times. It can't type into a locked Mac or unlock one. Keeping the Mac awake stops the display sleeping, and the Mac locking with it, while chats wait.")
                             .font(.caption).foregroundStyle(.secondary)
                     }
-                    Toggle("Warn me when the week will run out early", isOn: Binding(
-                        get: { store.warnWeekEarly },
-                        set: { on in
-                            store.warnWeekEarly = on
-                            if on { WeekWarning.requestPermission() }
-                        }))
-                        .disabled(!store.exactUsageOn)
-                    Toggle("Warn me before my usual limit time", isOn: Binding(
-                        get: { store.warnUsualLimit },
-                        set: { on in
-                            store.warnUsualLimit = on
-                            if on { WeekWarning.requestPermission() }
-                        }))
-                    if store.usualLimitTimes.isEmpty {
-                        Text("No usual limit time yet: it takes hits near the same time on three days in four weeks.")
-                            .font(.caption).foregroundStyle(.secondary)
-                    } else {
-                        Text("Your session limit usually hits around " + store.usualLimitTimes.map { LimitTimes.label($0) }.joined(separator: " and ") + ".")
+                    Section {
+                        Toggle("Retry chats when you're back online", isOn: $store.retryConnectionsOn)
+                    } header: {
+                        Text("Dropped connections")
+                    } footer: {
+                        Text("When the network drops mid-answer, Buddy presses Try again in that chat, at most three times.")
                             .font(.caption).foregroundStyle(.secondary)
                     }
-                    if (store.warnWeekEarly || store.warnUsualLimit), notificationsDenied {
-                        Text("Notifications are off for Buddy in System Settings → Notifications.")
-                            .font(.caption).foregroundStyle(.orange)
-                    }
-                    Button("Forget Usage Habits") { store.onForgetHabits?() }
-                } header: {
-                    Text("Pace")
-                } footer: {
-                    Text("Buddy learns your usual hours from Claude Code on this Mac (a small file in Application Support, never sent anywhere) to forecast the week. The weekly warning is one notification a week, sent only when even the low end of the forecast runs out over a day before the reset. The limit-time warning comes up to an hour before a time your session limit usually hits, only when the session is already 40% used.")
-                        .font(.caption).foregroundStyle(.secondary)
-                }
-                .task(id: "\(store.warnWeekEarly)\(store.warnUsualLimit)") {
-                    let settings = await UNUserNotificationCenter.current().notificationSettings()
-                    notificationsDenied = settings.authorizationStatus == .denied
-                }
-                Section("Claude Code") {
-                    LabeledContent("Hook") {
+                    Section("About") {
+                        LabeledContent("Version", value: Self.version)
+                        Toggle("Check for updates automatically", isOn: Binding(
+                            get: { ui.automaticUpdates },
+                            set: { on in ui.automaticUpdates = on; ui.setAutomaticUpdates?(on) }))
                         HStack {
-                            if ui.hookHealth.needsRepair {
-                                Button(ui.hookHealth == .binaryStale ? "Update" : "Repair") { ui.connect() }
-                            }
-                            Button(ui.connected ? "Disconnect" : "Connect") {
-                                ui.connected ? ui.disconnect() : ui.connect()
+                            Button("Check for Updates…") {
+                                if let check = ui.checkForUpdates { check() } else { NSWorkspace.shared.open(Self.releasesURL) }
                             }
                         }
-                    }
-                    Text("Accessibility is needed only for Continue now, Auto, and retrying dropped connections in the Claude app.")
-                        .font(.caption).foregroundStyle(.secondary)
-                    if store.chatTitlesUnavailable {
-                        Text("Chat titles unavailable: the Claude app changed its files")
-                            .font(.caption).foregroundStyle(Color.orange)
                     }
                 }
-                Section("About") {
-                    LabeledContent("Version", value: Self.version)
-                    Toggle("Check for updates automatically", isOn: Binding(
-                        get: { ui.automaticUpdates },
-                        set: { on in ui.automaticUpdates = on; ui.setAutomaticUpdates?(on) }))
-                    HStack {
-                        Button("Check for Updates…") {
-                            if let check = ui.checkForUpdates { check() } else { NSWorkspace.shared.open(Self.releasesURL) }
+                .formStyle(.grouped)
+                case .usage: Form {
+                    Section {
+                        Toggle("Exact usage from Anthropic", isOn: $store.exactUsageOn)
+                        if store.exactUsageOn, checkedAccount, let account {
+                            LabeledContent("Account") {
+                                HStack {
+                                    Text(account.orgName.map { "\(account.email) · \($0)" } ?? account.email)
+                                        .foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
+                                    Menu("Change") {
+                                        Button("Switch Account…") { signIn(switching: true) }
+                                        Button("Sign Out…", role: .destructive) { confirmSignOut = true }
+                                    }
+                                    .fixedSize()
+                                }
+                            }
                         }
+                        if let note = store.usage?.note {
+                            HStack(alignment: .firstTextBaseline) {
+                                Text(note).font(.caption).foregroundStyle(.orange)
+                                Spacer(minLength: 8)
+                                if store.usage?.needsSignIn == true {
+                                    Button("Sign In…") { signIn(switching: false) }
+                                        .help("Opens Terminal to run claude auth login, which finishes in your browser")
+                                }
+                            }
+                        }
+                    } header: {
+                        Text("Session and week")
+                    } footer: {
+                        Text("Off: an estimate from your chats on this Mac, marked ≈. On: the exact session and weekly numbers from Anthropic, read with Claude Code's sign-in. Apart from the update check, Buddy uses the network for nothing else.")
+                            .font(.caption).foregroundStyle(.secondary)
                     }
+                    Section {
+                        LabeledContent("Your usual hours") {
+                            if let data = store.habitData, data.learnedDays >= 21 {
+                                Text("Learned from \(Int(data.learnedDays)) days on this Mac")
+                            } else {
+                                Text("Learning: \(Int(store.habitData?.learnedDays ?? 0)) of 21 days")
+                            }
+                        }
+                        if let acc = store.habitData?.midWeekAccuracy {
+                            Text("Mid-week forecasts were off by \(Int(acc.points.rounded())) points on average (\(acc.weeks) week\(acc.weeks == 1 ? "" : "s")).")
+                                .font(.caption).foregroundStyle(.secondary)
+                        }
+                        Toggle("Warn me when the week will run out early", isOn: Binding(
+                            get: { store.warnWeekEarly },
+                            set: { on in
+                                store.warnWeekEarly = on
+                                if on { WeekWarning.requestPermission() }
+                            }))
+                            .disabled(!store.exactUsageOn)
+                        Toggle("Warn me before my usual limit time", isOn: Binding(
+                            get: { store.warnUsualLimit },
+                            set: { on in
+                                store.warnUsualLimit = on
+                                if on { WeekWarning.requestPermission() }
+                            }))
+                        if store.usualLimitTimes.isEmpty {
+                            Text("No usual limit time yet. Buddy needs to see the limit hit near the same time on three days in four weeks.")
+                                .font(.caption).foregroundStyle(.secondary)
+                        } else {
+                            Text("Your session limit usually hits around " + store.usualLimitTimes.map { LimitTimes.label($0) }.joined(separator: " and ") + ".")
+                                .font(.caption).foregroundStyle(.secondary)
+                        }
+                        if (store.warnWeekEarly || store.warnUsualLimit), notificationsDenied {
+                            Text("Notifications are off for Buddy in System Settings > Notifications.")
+                                .font(.caption).foregroundStyle(.orange)
+                        }
+                        Button("Forget My Usual Hours…") { confirmForget = true }
+                            .disabled(store.habitData == nil)
+                    } header: {
+                        Text("Forecast and warnings")
+                    } footer: {
+                        Text("Buddy learns when you usually use Claude Code to forecast your week. What it learns stays in a small file on this Mac. The weekly warning comes at most once a week, when you are likely to run out more than a day early. The limit warning comes up to an hour before your usual limit time, once the session is 40% used.")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                    .task(id: "\(store.warnWeekEarly)\(store.warnUsualLimit)") {
+                        guard Bundle.main.bundleIdentifier != nil else { return }  // the demo tool is no app bundle
+                        let settings = await UNUserNotificationCenter.current().notificationSettings()
+                        notificationsDenied = settings.authorizationStatus == .denied
+                    }
+                }
+                .formStyle(.grouped)
+                case .status: Form {
+                    statusSection
+                }
+                .formStyle(.grouped)
                 }
             }
-            .formStyle(.grouped)
+            .padding(.top, 10)
         }
         // A grouped Form scrolls, so it has no natural size of its own: give it a range and let
         // the window (resizable, size remembered) pick within it.
@@ -174,6 +186,11 @@ struct SettingsView: View {
         } message: {
             Text("Buddy uses Claude Code's sign-in, so this also signs out claude in Terminal. The Claude app keeps its own sign-in.")
         }
+        .confirmationDialog("Forget your usual hours?", isPresented: $confirmForget) {
+            Button("Forget", role: .destructive) { store.onForgetHabits?() }
+        } message: {
+            Text("Buddy deletes what it learned on this Mac. The weekly forecast needs about three weeks to learn it again.")
+        }
         .onAppear { ui.refreshConnection() }
     }
 
@@ -184,13 +201,24 @@ struct SettingsView: View {
             lastEvent: store.lastEventAt, now: Date(),
             accessibilityGranted: Continuer.canType,
             exactUsageOn: store.exactUsageOn, usage: store.usage)
-        return Section("Status") {
+        return Section {
+            if store.chatTitlesUnavailable {
+                Text("Chat titles unavailable: the Claude app changed its files").foregroundStyle(Color.orange)
+            }
             ForEach(summary.rows, id: \.label) { row in
                 LabeledContent(row.label) {
                     HStack {
                         Text(row.value)
                             .foregroundStyle(row.tone == .attention ? Color.orange : row.tone == .good ? Color.green : Color.secondary)
                             .multilineTextAlignment(.trailing)
+                        if row.label == "Hook" {
+                            if ui.hookHealth.needsRepair {
+                                Button(ui.hookHealth == .binaryStale ? "Update" : "Repair") { ui.connect() }
+                            }
+                            Button(ui.connected ? "Disconnect" : "Connect") {
+                                ui.connected ? ui.disconnect() : ui.connect()
+                            }
+                        }
                         if row.label == "Accessibility", summary.offersAccessibilitySettings {
                             Button("Open Privacy Settings") { Self.openAccessibilitySettings() }
                         }
@@ -201,6 +229,9 @@ struct SettingsView: View {
                 Button("Reveal Log") { Self.revealLog() }
                 Button("Copy Diagnostics") { Self.copyDiagnostics(ui: ui, store: store) }
             }
+        } footer: {
+            Text("The hook is a small program Claude Code runs to tell Buddy what each chat is doing. Accessibility lets Buddy type \"continue\" or press Try again in the Claude app. Everything else works without Accessibility.")
+                .font(.caption).foregroundStyle(.secondary)
         }
     }
 

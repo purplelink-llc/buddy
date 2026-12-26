@@ -21,6 +21,7 @@ struct Guy: View {
     /// Hop eagerly; after the first seconds a waiting guy hops only now and then.
     var urgent = false
 
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var blink = false
     @State private var look: CGFloat = 0
     @State private var hop = false
@@ -55,7 +56,7 @@ struct Guy: View {
         }
         .frame(width: s, height: s)
         .offset(y: hop ? -s * 0.16 : 0)
-        .task(id: "\(mood.rawValue)-\(urgent)") { await animate() }
+        .task(id: "\(mood.rawValue)-\(urgent)-\(reduceMotion)") { await animate() }
     }
 
     /// A short triangle ear pointing straight up, with a lighter inside.
@@ -86,6 +87,8 @@ struct Guy: View {
     private func animate() async {
         look = 0
         hop = false
+        blink = false
+        guard !reduceMotion else { return }  // the face still changes with the mood
         if mood == .done { await jump() }
         while !Task.isCancelled {
             switch mood {
@@ -163,6 +166,11 @@ struct NotchShape: Shape {
 struct PillView: View {
     @ObservedObject var store: Store
     @ObservedObject var ui: UIState
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    /// The row under the pointer: lit, with a clear button where its time was.
+    @State private var hoveredRow: String?
+    /// Small print on black. The system's tertiary gray is under 3 to 1 there; this is over 7.
+    static let quiet = Color.white.opacity(0.62)
 
     var body: some View {
         VStack(spacing: 0) {
@@ -173,8 +181,8 @@ struct PillView: View {
         }
         // The window is sized to the pill; draw from its top centre.
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-        .animation(.spring(response: 0.35, dampingFraction: 0.82), value: ui.shown)
-        .animation(.spring(response: 0.35, dampingFraction: 0.82), value: ui.expanded)
+        .animation(reduceMotion ? nil : .spring(response: 0.35, dampingFraction: 0.82), value: ui.shown)
+        .animation(reduceMotion ? nil : .spring(response: 0.35, dampingFraction: 0.82), value: ui.expanded)
         .environment(\.colorScheme, .dark)
     }
 
@@ -182,7 +190,7 @@ struct PillView: View {
         let size = ui.size
         return VStack(spacing: 0) {
             header.frame(height: ui.geometry.barHeight)
-            if ui.expanded { rows }
+            if ui.expanded { rows; footer }
         }
         .frame(width: size.width, height: size.height, alignment: .top)
         .background(.black)
@@ -224,7 +232,49 @@ struct PillView: View {
                 store.openTop()
             }
         }
-        .help(store.ordered.isEmpty ? "" : "Click to go to the session that needs you most")
+        .help(store.ordered.isEmpty ? "" : "Click to open the chat that needs you most")
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel(headerLabel)
+        .accessibilityAddTraits(store.ordered.isEmpty ? [] : .isButton)
+        .accessibilityAction { store.openTop() }
+    }
+
+    /// What the colors and numbers beside the notch say, in words.
+    private var headerLabel: String {
+        func chats(_ n: Int, _ what: String) -> String { "\(n) chat\(n == 1 ? "" : "s") \(what)" }
+        var parts = ["Buddy"]
+        if store.attentionCount > 0 { parts.append(chats(store.attentionCount, store.attentionCount == 1 ? "needs you" : "need you")) }
+        if store.workingCount > 0 { parts.append(chats(store.workingCount, "working")) }
+        if !store.pausedSessions.isEmpty { parts.append(chats(store.pausedSessions.count, "paused by a usage limit")) }
+        if store.unseenDoneCount > 0 { parts.append(chats(store.unseenDoneCount, "finished")) }
+        if let shown = store.shownUsage {
+            parts.append("\(store.usage?.exact == true ? "" : "about ")\(Int(shown.window.percent.rounded())) percent of the \(shown.isWeek ? "week" : "session") used")
+        }
+        return parts.joined(separator: ", ")
+    }
+
+    /// The usage lines carry a time mark and an arrow, which need a key more than the rows need a hint.
+    private var showsPace: Bool {
+        guard let u = store.usage, u.exact else { return false }
+        return [(u.session, false), (u.week, true)].contains { w, week in w.map { pace($0, week: week) != nil } ?? false }
+    }
+
+    /// Under the list: what a row does (or how to read the usage lines), and Settings in plain sight (it was only in the right-click menu).
+    private var footer: some View {
+        HStack(spacing: 6) {
+            Text(showsPace ? "Line: time passed. Arrow: where this rate ends."
+                 : store.ordered.isEmpty ? "" : "Click a chat to open it. Swipe to clear it.")
+                .font(.system(size: 10)).foregroundStyle(Self.quiet).lineLimit(1).minimumScaleFactor(0.9)
+            Spacer(minLength: 4)
+            Button { ui.openSettings?() } label: {
+                Label("Settings", systemImage: "gearshape").font(.system(size: 10.5, weight: .medium))
+                    .foregroundStyle(Color.white.opacity(0.8))
+                    .padding(.horizontal, 6).frame(height: 20).contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(.leading, 18).padding(.trailing, 10)
+        .frame(height: UIState.footerHeight)
     }
 
     @ViewBuilder private var badge: some View {
@@ -273,10 +323,13 @@ struct PillView: View {
             }
             .font(.system(size: 11, weight: .semibold).monospacedDigit())
             if let pace {
-                (pace.runsOutAt != nil ? Text(Image(systemName: "exclamationmark.triangle.fill")).font(.system(size: 7)) + Text(" ") : Text(""))
-                    + Text("→\(Int(pace.projected.rounded()))%")
-                    .font(.system(size: 9, weight: .semibold).monospacedDigit())
-                    .foregroundColor(pace.runsOutAt != nil ? .orange : .secondary)
+                // Two views, not one joined text: that was cut to "→12…" here, and its triangle lost its color.
+                HStack(spacing: 1) {
+                    if pace.runsOutAt != nil { Image(systemName: "exclamationmark.triangle.fill").font(.system(size: 7)) }
+                    Text("→\(Int(pace.projected.rounded()))%").font(.system(size: 9, weight: .semibold).monospacedDigit())
+                }
+                .foregroundStyle(pace.runsOutAt != nil ? AnyShapeStyle(.orange) : AnyShapeStyle(.secondary))
+                .fixedSize()
             } else if let reset = w.resetsAt, reset > Date() {
                 Text(week ? reset.formatted(.dateTime.weekday(.abbreviated))
                           : reset.formatted(.dateTime.hour(.defaultDigits(amPM: .omitted)).minute()))
@@ -379,7 +432,7 @@ struct PillView: View {
                 Label("Auto", systemImage: store.autoContinueOn ? "checkmark.circle.fill" : "circle")
             }
             .buttonStyle(.bordered).controlSize(.small)
-            .help("Type \"continue\" into chats still paused a few minutes after the reset")
+            .help("Type \"continue\" into chats still paused about a minute after the limit resets")
         }
         .padding(.horizontal, 10)
         .frame(height: UIState.bannerHeight - 6)
@@ -391,15 +444,15 @@ struct PillView: View {
     private func bannerDetail(chats: String) -> String {
         if store.limitHasReset {
             // Still paused after the reset: Claude did not pick these up by itself.
-            return Continuer.canType ? "\(chats) · Continue now types continue in each"
+            return Continuer.canType ? "\(chats) · Continue now types \"continue\" in each"
                                      : "\(chats) · allow Buddy in Accessibility to continue them"
         }
         guard store.autoContinueOn else { return "\(chats) · Claude should resume them after the reset" }
         guard Continuer.canType else { return "\(chats) · allow Buddy in Accessibility to type" }
         if let at = store.autoContinueAt {
-            return "\(chats) · backup types continue at \(at.formatted(date: .omitted, time: .shortened))"
+            return "\(chats) · Buddy types \"continue\" at \(at.formatted(date: .omitted, time: .shortened))"
         }
-        return "\(chats) · backup types continue after the reset"
+        return "\(chats) · Buddy types \"continue\" after the reset"
     }
 
     /// First run, or the hook broke later: Buddy sees nothing until Claude Code reports to it.
@@ -504,7 +557,7 @@ struct PillView: View {
             }
             Spacer(minLength: 4)
             if let limits = line.limits {
-                Text(limits).font(.system(size: 10).monospacedDigit()).foregroundStyle(.tertiary)
+                Text(limits).font(.system(size: 10).monospacedDigit()).foregroundStyle(Self.quiet)
             }
         }
         .lineLimit(1)
@@ -541,13 +594,14 @@ struct PillView: View {
             if let out = pace?.runsOutAt {
                 // Not color alone: a warning sign before the run-out time.
                 (Text(Image(systemName: "exclamationmark.triangle.fill")).font(.system(size: 8))
-                 + Text(" out " + (weekly ? out.formatted(.dateTime.weekday(.abbreviated).hour()) : out.formatted(date: .omitted, time: .shortened))))
+                 + Text(" runs out " + (weekly ? out.formatted(.dateTime.weekday(.abbreviated).hour()) : out.formatted(date: .omitted, time: .shortened))))
                     .font(.system(size: 10, weight: .semibold).monospacedDigit()).foregroundStyle(.orange)
-                    .frame(width: 84, alignment: .trailing)
+                    .minimumScaleFactor(0.85)
+                    .frame(width: 112, alignment: .trailing)
             } else {
-                Text(reset.map { weekly ? $0.formatted(.dateTime.weekday(.abbreviated).hour()) : $0.formatted(date: .omitted, time: .shortened) } ?? "")
-                    .font(.system(size: 10).monospacedDigit()).foregroundStyle(.tertiary)
-                    .frame(width: 84, alignment: .trailing)
+                Text(reset.map { "resets " + (weekly ? $0.formatted(.dateTime.weekday(.abbreviated).hour()) : $0.formatted(date: .omitted, time: .shortened)) } ?? "")
+                    .font(.system(size: 10).monospacedDigit()).foregroundStyle(Self.quiet).minimumScaleFactor(0.85)
+                    .frame(width: 112, alignment: .trailing)
             }
         }
         .lineLimit(1)
@@ -565,7 +619,7 @@ struct PillView: View {
         text += "."
         if let pace, let reset { text += " " + pace.sentence(resetsAt: reset, weekly: weekly) }
         if weekly, let budget = UsagePace.dailyBudget(percent: w.percent, resetsAt: reset, now: Date()) { text += " " + budget }
-        if approx { text += " Estimated from your chats on this Mac (Settings → Usage for exact numbers)." }
+        if approx { text += " Estimated from your chats on this Mac (Settings > Usage for exact numbers)." }
         text += " The tick marks how much of the window's time has passed."
         return text
     }
@@ -577,11 +631,13 @@ struct PillView: View {
         if let text = store.jumpNotice { jumpNoticeRow(text) }
         if !store.pausedSessions.isEmpty { limitBanner }
         if store.ordered.isEmpty {
-            Text("No Claude sessions right now")
-                .font(.system(size: 12))
-                .foregroundStyle(.secondary)
-                .frame(maxWidth: .infinity, minHeight: RowLayout.height)
-                .padding(.bottom, 8)
+            VStack(spacing: 2) {
+                Text("No chats right now").font(.system(size: 12, weight: .semibold))
+                Text(ui.connected ? "Start one in Claude Code and it shows up here." : "Connect Buddy to see your Claude Code chats here.")
+                    .font(.system(size: 11)).foregroundStyle(Self.quiet)
+            }
+            .frame(maxWidth: .infinity, minHeight: RowLayout.height)
+            .padding(.bottom, 8)
         } else {
             list
         }
@@ -632,10 +688,18 @@ struct PillView: View {
                     .gesture(DragGesture(minimumDistance: 8)
                         .onChanged { ui.swipe(s.id, to: $0.translation.width) }
                         .onEnded { _ in ui.endSwipe() })
-                    .contextMenu {
-                        Button("Go to Session") { store.open(s.id) }
-                        Button("Dismiss") { store.dismiss(s.id) }
+                    .onHover { inside in
+                        if inside { hoveredRow = s.id } else if hoveredRow == s.id { hoveredRow = nil }
                     }
+                    .contextMenu {
+                        Button("Open Chat") { store.open(s.id) }
+                        Button("Clear from List") { store.dismiss(s.id) }
+                    }
+                    .accessibilityElement(children: .ignore)
+                    .accessibilityLabel("\(s.name), \(s.prompt). \(s.mood == .attention ? s.attentionText : s.activity)")
+                    .accessibilityAddTraits(.isButton)
+                    .accessibilityAction { store.open(s.id) }
+                    .accessibilityAction(named: "Clear from List") { store.dismiss(s.id) }
                     .id(s.id)
             }
         }
@@ -651,10 +715,18 @@ struct PillView: View {
                     Text(s.name).font(.system(size: 12, weight: .semibold))
                     Text(s.prompt).font(.system(size: 11)).foregroundStyle(.secondary)
                     Spacer(minLength: 4)
-                    if s.mood >= .working, let started = s.turnStarted {
-                        Text(started, style: .timer).font(.system(size: 10).monospacedDigit()).foregroundStyle(.tertiary)
+                    if hoveredRow == s.id {
+                        Button { store.dismiss(s.id) } label: {
+                            Image(systemName: "xmark").font(.system(size: 9, weight: .bold)).foregroundStyle(Color.white.opacity(0.8))
+                                .frame(width: 20, height: 14).contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain).help("Clear from the list")
+                    } else if s.mood >= .working, let started = s.turnStarted {
+                        Text(started, style: .timer).font(.system(size: 10).monospacedDigit()).foregroundStyle(Self.quiet)
                     } else {
-                        Text(s.updated, style: .relative).font(.system(size: 10)).foregroundStyle(.tertiary)
+                        TimelineView(.periodic(from: .now, by: 30)) { context in
+                            Text(StatusSummary.lastEventText(s.updated, now: context.date)).font(.system(size: 10)).foregroundStyle(Self.quiet)
+                        }
                     }
                 }
                 .lineLimit(1)
@@ -666,18 +738,18 @@ struct PillView: View {
         }
         .padding(.horizontal, 8)
         .frame(height: RowLayout.height)
-        .background(RoundedRectangle(cornerRadius: 10).fill(alert ? Color.orange.opacity(0.14) : .clear))
+        .background(RoundedRectangle(cornerRadius: 10).fill(alert ? Color.orange.opacity(hoveredRow == s.id ? 0.24 : 0.14)
+                                                                 : Color.white.opacity(hoveredRow == s.id ? 0.1 : 0)))
         .contentShape(Rectangle())
     }
 
     @ViewBuilder private var menu: some View {
         Button("Settings…") { ui.openSettings?() }
-        Button("Clear Finished Sessions") { store.clearFinished() }
+        Button("Clear Finished Chats") { store.clearFinished() }
         if store.exactUsageOn {
             Toggle("Show Weekly Usage in the Notch", isOn: Binding(
                 get: { store.notchWindow == .week }, set: { store.notchWindow = $0 ? .week : .session }))
         }
-        Button("Forget Usage Habits") { store.onForgetHabits?() }
         Divider()
         Button("Quit Buddy") { NSApp.terminate(nil) }
     }
@@ -706,6 +778,10 @@ private struct WeekStrip: View {
         return HStack(alignment: .center, spacing: 8) {
             Text("Days").font(.system(size: 10, weight: .semibold)).foregroundStyle(.secondary)
                 .frame(width: 46, alignment: .leading)
+            if top <= 1 {
+                // Nothing measured yet: seven empty boxes would say nothing.
+                Text("Fills in as you use Claude Code").font(.system(size: 10)).foregroundStyle(PillView.quiet).fixedSize()
+            } else {
             HStack(alignment: .bottom, spacing: 6) {
                 ForEach(0..<7, id: \.self) { i in
                     VStack(spacing: 2) {
@@ -721,12 +797,13 @@ private struct WeekStrip: View {
                         .frame(height: 18)
                         .overlay(i == today ? RoundedRectangle(cornerRadius: 2).stroke(Color.white.opacity(0.6), lineWidth: 1) : nil)
                         Text(windowStart.addingTimeInterval(Double(i) * 86400).formatted(.dateTime.weekday(.narrow)))
-                            .font(.system(size: 8, weight: .medium)).foregroundStyle(.tertiary)
+                            .font(.system(size: 8.5, weight: .medium)).foregroundStyle(PillView.quiet)
                     }
                     .frame(maxWidth: .infinity)
                 }
             }
             .frame(width: 168)
+            }
             Spacer(minLength: 8)
             if let caption {
                 Text(caption).font(.system(size: 10).monospacedDigit()).foregroundStyle(.secondary).lineLimit(1).fixedSize()

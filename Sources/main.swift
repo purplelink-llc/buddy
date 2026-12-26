@@ -266,10 +266,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, SPUStandardUserDriverD
             let window = NSWindow(contentViewController: host)
             window.title = "Buddy Settings"
             window.styleMask = [.titled, .closable, .miniaturizable, .resizable]
-            window.setContentSize(NSSize(width: 460, height: 560))
+            window.setContentSize(NSSize(width: 460, height: 660))
             window.contentMinSize = NSSize(width: 400, height: 280)
             window.isReleasedWhenClosed = false
-            // Remembers the size and place you leave it at (first time: 460 × 560, centred).
+            // Remembers the size and place you leave it at (first time: 460 × 660, centered).
             if !window.setFrameUsingName("BuddySettings") { window.center() }
             window.setFrameAutosaveName("BuddySettings")
             settingsWindow = window

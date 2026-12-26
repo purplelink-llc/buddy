@@ -178,7 +178,7 @@ final class UIState: ObservableObject {
     var size: CGSize {
         guard expanded else { return CGSize(width: collapsedWidth, height: geometry.barHeight) }
         return CGSize(width: max(collapsedWidth, 420),
-                      height: geometry.barHeight + usageSpace + bannerSpace + RowLayout.listHeight(rows: store.ordered.count) + 8)
+                      height: geometry.barHeight + usageSpace + bannerSpace + RowLayout.listHeight(rows: store.ordered.count) + 8 + Self.footerHeight)
     }
 
     /// The plan-usage rows at the top of the open list: one line per window (session, week), never wrapped.
@@ -217,6 +217,8 @@ final class UIState: ObservableObject {
     /// The usage-limit banner above the list, when chats are paused.
     static let bannerHeight: CGFloat = 50
     static let noticeHeight: CGFloat = 34
+    /// The hint and the Settings button under the list.
+    static let footerHeight: CGFloat = 26
     var bannerSpace: CGFloat {
         (store.pausedSessions.isEmpty ? 0 : Self.bannerHeight) + (showSetup ? Self.bannerHeight : 0)
             + (accessibilityNotice == nil ? 0 : Self.bannerHeight)

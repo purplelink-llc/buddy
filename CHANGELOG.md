@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.14.0
+
+### Added
+- **Settings in plain sight.** The open list has a Settings button under it. Before, Settings was only in the right-click menu.
+- **A clear button on each chat.** Point at a row and it lights up, with an X that clears it. Swiping still works.
+- **VoiceOver.** Buddy reads the notch in words, and each chat is a button you can open or clear.
+
+### Changed
+- **Settings has three tabs:** General, Usage and Status. It opens on Status when the hook needs fixing.
+- **Forgetting your usual hours asks first.** It was one click in the right-click menu, and learning them again takes about three weeks. It is now under Settings > Usage.
+- **Easier to read.** Times and dates in the list are lighter, the reset column says "resets", and finished chats say "5 min ago".
+- **One word for a chat.** "Session" now always means the 5-hour usage window.
+- **Reduce Motion** stops the character's hops and glances and the opening animation.
+
+### Fixed
+- The run-out time in the usage rows was cut off at two-digit hours ("out Sun 10...").
+
 ## 0.13.4
 
 ### Security
