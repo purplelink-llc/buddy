@@ -205,7 +205,7 @@ final class Store: ObservableObject {
         get { defaults.double(forKey: "warnedLimitAt") }
         set { defaults.set(newValue, forKey: "warnedLimitAt") }
     }
-    /// Deletes the learned habits (right-click → Forget Usage Habits).
+    /// Deletes the learned habits (Settings > Usage > Forget My Usual Hours…).
     var onForgetHabits: (() -> Void)?
     /// Asks the app to re-read usage now (set by the app delegate).
     var onRefreshUsage: (() -> Void)?

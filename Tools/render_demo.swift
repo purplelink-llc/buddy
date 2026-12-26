@@ -122,6 +122,30 @@ MainActor.assumeIsolated {
     render("collapsed-usage-wide", height: 70, expanded: false, (1...12).map { i in
         event(#"{"hook_event_name":"UserPromptSubmit","session_id":"y\#(i)","cwd":"/Users/me/Code/acme","prompt":"go"}"#)
     }, usage: UsageReading(session: .init(percent: 88, resetsAt: now.addingTimeInterval(4 * 3600 + 59 * 60 + 50)), week: nil, exact: true))
+    render("empty", height: 150, expanded: true, [])
     render("collapsed-usage-limit", height: 70, expanded: false, limitEvents,
            usage: UsageReading(session: .init(percent: 100, resetsAt: reset), week: nil, exact: true))
+
+    // The Settings tabs (`demo settings`): real windows, for checking the layout.
+    if CommandLine.arguments.contains("settings") {
+        NSApplication.shared.setActivationPolicy(.accessory)
+        for (tab, name) in [(SettingsView.Tab.general, "general"), (.usage, "usage"), (.status, "status")] {
+            let store = Store(defaults: UserDefaults(suiteName: "buddy-demo-\(UUID().uuidString)")!, sound: { _ in })
+            let ui = UIState(store: store, geometry: NotchGeometry(screenFrame: NSRect(x: 0, y: 0, width: 760, height: 500), notchWidth: 186, barHeight: 32))
+            let host = NSHostingView(rootView: SettingsView(store: store, ui: ui, tab: tab))
+            let window = NSWindow(contentRect: NSRect(x: 60, y: 60, width: 460, height: 700), styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
+            window.isReleasedWhenClosed = false
+            window.title = "Buddy Settings"
+            window.contentView = host
+            window.orderFrontRegardless()
+            RunLoop.main.run(until: Date().addingTimeInterval(1.5))
+            let shot = Process()  // the window alone, tab bar and title included
+            shot.executableURL = URL(fileURLWithPath: "/usr/sbin/screencapture")
+            shot.arguments = ["-x", "-o", "-l", "\(window.windowNumber)", outDir.appendingPathComponent("settings-\(name).png").path]
+            try! shot.run()
+            shot.waitUntilExit()
+            print("wrote settings-\(name).png")
+            window.close()
+        }
+    }
 }

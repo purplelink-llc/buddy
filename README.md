@@ -31,7 +31,7 @@ You need a Mac with Apple silicon, macOS 14 or later, and Claude Code (the `clau
 2. Open Buddy. It appears in the notch with a **Connect Buddy to Claude Code** banner.
 3. Click **Connect**. Buddy adds its hook to `~/.claude/settings.json` (a backup is kept next to it) and copies a small program to `~/.claude/hooks/buddy-hook`.
 
-Sessions that start after you connect appear in Buddy. Right-click Buddy and choose **Settings…** for sounds, open at login, Auto, connection retries, and checking for updates.
+Sessions that start after you connect appear in Buddy. Hover over the notch and click **Settings** for sounds, open at login, Auto, connection retries, and checking for updates.
 
 To use **Continue now** and **Auto** with the Claude app, allow Buddy in System Settings > Privacy & Security > Accessibility. Buddy asks the first time you use them.
 
@@ -67,7 +67,7 @@ When one of these breaks, Buddy says so where it can:
 - If Auto or Continue now is on without Accessibility, the open list shows an orange line with an Open Privacy Settings button. Buddy checks the permission at launch and every time the list opens, whether by hover, for a waiting session or for the setup banner. While the list stays open it re-reads the permission every 2 seconds, so granting or revoking it updates the line without reopening the list.
 - If the hook entry or `~/.claude/hooks/buddy-hook` is missing or out of date, Buddy shows the Connect or Update banner. After a Buddy update, an older hook is refreshed without a banner.
 
-**Settings → Status** lists the hook, the last event, Accessibility and exact usage, and **Copy Diagnostics** copies the same lines as plain text, including the macOS version and ending with a "Last Continue:" line (outcome word and time only), with no paths, transcripts or chat titles, for an issue report.
+**Settings > Status** lists the hook, the last event, Accessibility and exact usage, and **Copy Diagnostics** copies the same lines as plain text, including the macOS version and ending with a "Last Continue:" line (outcome word and time only), with no paths, transcripts or chat titles, for an issue report.
 
 Some limits remain. The Continue status line wraps to two lines and has a tooltip with the full text, but a very long reason can still be cut off in a narrow notch. A chat title is found past the first 16 KB in files of any size. For files up to 4 MB Buddy parses the file; for larger ones it scans for the top-level title and ignores nested "title" keys, but it gives up after 32 MB, so a title beyond that is not shown. When a title is in the first 16 KB, Buddy finds it with a pattern match that can still pick a nested title there. A chat file changed in the last 3 seconds that fails the check is looked at once more after 1 second, so a file caught mid-save does not count as unreadable; the notice appears only when every file still fails. Buddy cannot tell when a link opens the wrong chat. Because these features rely on parts of the Claude app that Anthropic does not document, an update can still break one in a way Buddy does not detect. Please open an issue when that happens.
 
@@ -83,7 +83,7 @@ Some limits remain. The Continue status line wraps to two lines and has a toolti
 
 ## Uninstall
 
-Right-click Buddy, choose **Settings…**, and click **Disconnect** next to Hook. Then quit Buddy and delete `/Applications/Buddy.app`. Disconnecting removes Buddy's hook entries and `~/.claude/hooks/buddy-hook`, and it leaves your other hooks alone.
+Hover over the notch, click **Settings**, open **Status** and click **Disconnect** next to Hook. Then quit Buddy and delete `/Applications/Buddy.app`. Disconnecting removes Buddy's hook entries and `~/.claude/hooks/buddy-hook`, and it leaves your other hooks alone.
 
 ## License
 
