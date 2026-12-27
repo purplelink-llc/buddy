@@ -11,6 +11,7 @@ Buddy is an independent open-source project by Purplelink LLC. It is not made by
 - **Working:** a purple dog sits beside the notch and does what Claude does: reads, types, searches or watches a terminal. A blue dot (and a count) shows how many sessions are busy, and each row shows its steps and helpers.
 - **Needs you:** when a session asks for permission, asks a question, or has a plan for you to review, an orange light runs around the notch, the dog taps the edge, and Buddy plays a sound and opens for 20 seconds. After that an orange badge stays until you answer, and the dog taps again after 1, 5 and 15 minutes.
 - **Questions:** when Claude asks you to choose, the choices appear in the list. Click one, press its number, or write your own answer. The same question stays open in the chat, and the first answer counts.
+- **Permission requests (optional, terminal chats only):** turn on **Review permission requests from terminal chats** in Settings, and a request gets a **Review…** button. It shows the whole command and its folder, then **Deny** or **Allow once**. Buddy never allows anything for later. A request too long to show whole can only be allowed in the terminal. The prompt stays open there too, and the first answer counts.
 - **Finished:** Buddy smiles, plays a chime, says how long the turn took ("Finished in 3m 12s"), and shows the start of the answer. A green check stays until you hover the notch.
 - **Jump to it:** click a session to open that exact chat in the Claude app, that exact Terminal or iTerm2 tab, or that project's VS Code or Cursor window. Click or swipe a row to clear it.
 - **Keyboard:** Control-Shift-Command-B opens the chat that has waited longest. Change it in Settings.
@@ -28,6 +29,8 @@ Buddy has no Dock icon and no account. Until it knows your usage, it hides compl
 
 ![A question from Claude with three choices and a field for your own answer](design/demo/list-question.png)
 
+![A permission request from a terminal chat: the whole command, its folder, and the Deny and Allow once buttons](design/demo/list-review.png)
+
 ## Install
 
 You need a Mac with Apple silicon, macOS 14 or later, and Claude Code (the `claude` command or the Code tab of the Claude app).
@@ -44,7 +47,7 @@ To use **Continue now** and **Auto-continue** with the Claude app, allow Buddy i
 
 Buddy asks for more than most small apps, so here is all of it.
 
-- **Your Claude Code events.** Claude Code runs `buddy-hook` at each step of a session (a prompt, a tool call, a question, a finish). The hook writes the event to a folder that exists only while Buddy is running. The finish event includes Claude's last answer. Buddy shows the start of it and keeps it only in memory. The hook adds about 4 to 5 ms per event on an M-series Mac. When Buddy is closed, the hook does nothing. With **Answer questions from Buddy** on, one more copy of the hook waits while a question is open and passes your answer to Claude Code. It answers only questions, never permission requests.
+- **Your Claude Code events.** Claude Code runs `buddy-hook` at each step of a session (a prompt, a tool call, a question, a finish). The hook writes the event to a folder that exists only while Buddy is running. The finish event includes Claude's last answer. Buddy shows the start of it and keeps it only in memory. The hook adds about 4 to 5 ms per event on an M-series Mac. When Buddy is closed, the hook does nothing. With **Answer questions from Buddy** on, one more copy of the hook waits while a question is open and passes your answer to Claude Code. That entry answers only questions. With **Review permission requests from terminal chats** on (it is off until you turn it on), another copy waits in the same way while a terminal chat asks for permission, and passes on only the button you pressed: allow this once, or deny.
 - **The ends of your session transcripts.** Buddy reads the last 64 KB of a transcript in two cases. The first is to notice that you pressed Esc (Claude Code sends no event for that). The second is to find chats a usage limit paused. Buddy never sends them anywhere.
 - **The Claude app's chat list.** Buddy reads the first 16 KB of each chat file in `~/Library/Application Support/Claude`. It uses them to show chat titles instead of folder names and to find paused chats.
 - **Accessibility (optional).** Buddy uses it only to type "continue" into paused Claude app chats, or to press **Try again** in a chat a dropped connection stopped. It waits until the screen is unlocked (and, for **Auto-continue**, until you stop typing), then puts you back in the app you were using.

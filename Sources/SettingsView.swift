@@ -55,6 +55,13 @@ struct SettingsView: View {
                         Text("When Claude asks a question, its choices appear in the list. You can still answer in the chat; the first answer counts. This changes one entry in ~/.claude/settings.json, with a backup beside it.")
                             .font(.caption).foregroundStyle(.secondary)
                     }
+                    Section {
+                        Toggle("Review permission requests from terminal chats", isOn: Binding(get: { ui.approvals }, set: { ui.setApprovals($0) }))
+                            .disabled(!ui.connected)
+                    } footer: {
+                        Text("Review… shows the whole command, then Deny or Allow once. Buddy never allows anything for later, and a request too long to show whole can only be allowed in the terminal. Chats in the Claude app are answered there. This changes one entry in ~/.claude/settings.json, with a backup beside it.")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
                     Section("Keyboard") { ShortcutRow() }
                     Section {
                         Toggle("Auto-continue chats paused by a usage limit", isOn: Binding(

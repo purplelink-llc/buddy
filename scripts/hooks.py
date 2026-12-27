@@ -41,6 +41,8 @@ def main():
     original = SETTINGS.read_text() if SETTINGS.exists() else "{}"
     settings = json.loads(original)
     hooks = settings.setdefault("hooks", {})
+    approvals = any("buddy-hook\" Approve" in h.get("command", "")
+                    for g in hooks.get("PermissionRequest", []) for h in g.get("hooks", []))
     strip(hooks)
 
     if action == "install":
@@ -58,6 +60,9 @@ def main():
         # Answering Claude's questions from the notch: waits, while the chat shows the same question.
         hooks["PermissionRequest"].append({"matcher": "AskUserQuestion", "hooks": [
             {"type": "command", "command": '"$HOME/.claude/hooks/buddy-hook" Answer', "timeout": 6 * 3600}]})
+        if approvals:  # only Buddy's Settings turns this on; keep it
+            hooks["PermissionRequest"].append({"matcher": "^(?!(AskUserQuestion|ExitPlanMode)$).*", "hooks": [
+                {"type": "command", "command": '"$HOME/.claude/hooks/buddy-hook" Approve', "timeout": 6 * 3600}]})
     else:
         if not hooks:
             del settings["hooks"]

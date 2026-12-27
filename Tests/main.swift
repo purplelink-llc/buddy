@@ -780,6 +780,10 @@ if let hook = ProcessInfo.processInfo.environment["BUDDY_HOOK"] {
     run("PostToolUse", #"{"session_id":"S-1","agent_id":"h-7","hook_event_name":"PostToolUse","tool_response":"x"}"#)
     let helperFile = try! FileManager.default.contentsOfDirectory(at: inbox, includingPropertiesForKeys: nil)[0]
     expect(HookEvent(data: try! Data(contentsOf: helperFile), date: Date())?.agent == "h-7", "PostToolUse keeps the helper's id")
+    try! FileManager.default.removeItem(at: helperFile)
+    run("PostToolUse", #"{"session_id":"S-1","hook_event_name":"PostToolUse","tool_response":"\"tool_use_id\":\"fake\"\#(huge)","tool_use_id":"toolu_9","duration_ms":4}"#)
+    let usedFile = try! FileManager.default.contentsOfDirectory(at: inbox, includingPropertiesForKeys: nil)[0]
+    expect(HookEvent(data: try! Data(contentsOf: usedFile), date: Date())?.toolUseID == "toolu_9", "and the call's id, not one in its output")
     expect(parsed?.host == Host(bundleID: "com.apple.Terminal", desktopSessionID: "local_1x", tty: ""), "header sanitized: \(String(describing: parsed?.host))")
 } else {
     print("skipped hook binary tests (BUDDY_HOOK not set)")
@@ -1155,7 +1159,7 @@ do {
 // MARK: auto-continue safety rules (Tests/ContinueTests.swift), on the main actor with a fake clock
 var continueTestsDone = false
 MainActor.assumeIsolated { triageTests() }  // Tests/TriageTests.swift
-Task { @MainActor in await askTests(); await continueTests(); continueTestsDone = true }
+Task { @MainActor in await askTests(); await approvalTests(); await continueTests(); continueTestsDone = true }
 while !continueTestsDone { RunLoop.main.run(until: Date().addingTimeInterval(0.01)) }
 
 print(failures == 0 ? "all \(checks) checks passed" : "\(failures) of \(checks) checks failed")
