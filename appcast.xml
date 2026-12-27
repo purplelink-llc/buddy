@@ -3,13 +3,13 @@
   <channel>
     <title>Buddy</title>
     <item>
-      <title>Buddy 0.14.0</title>
-      <pubDate>Sat, 26 Dec 2026 17:24:55 -0500</pubDate>
-      <sparkle:version>24</sparkle:version>
-      <sparkle:shortVersionString>0.14.0</sparkle:shortVersionString>
+      <title>Buddy 0.15.0</title>
+      <pubDate>Sat, 26 Dec 2026 19:25:32 -0500</pubDate>
+      <sparkle:version>25</sparkle:version>
+      <sparkle:shortVersionString>0.15.0</sparkle:shortVersionString>
       <sparkle:minimumSystemVersion>14.0</sparkle:minimumSystemVersion>
-      <sparkle:releaseNotesLink>https://github.com/purplelink-llc/buddy/releases/tag/v0.14.0</sparkle:releaseNotesLink>
-      <enclosure url="https://github.com/purplelink-llc/buddy/releases/download/v0.14.0/Buddy.zip" sparkle:edSignature="5pbVSnYYW5A3izHPZaZXRfsEJTBoPgVqefjAHg9GmjD8QAjPThPZ96N/wONRR8Q7xNPiXNVubJL95H9NWRDSDg==" length="3358413" type="application/octet-stream"/>
+      <sparkle:releaseNotesLink>https://github.com/purplelink-llc/buddy/releases/tag/v0.15.0</sparkle:releaseNotesLink>
+      <enclosure url="https://github.com/purplelink-llc/buddy/releases/download/v0.15.0/Buddy.zip" sparkle:edSignature="G/yTXKCsg039MHCoVY3R+Cfj2NKwbvZb+0n/yNtbiS+TiGBi4Pt9RbR2njO2riTgFM/t6aX+9e9v5zhFg97/Cg==" length="3575651" type="application/octet-stream"/>
     </item>
   </channel>
 </rss>
