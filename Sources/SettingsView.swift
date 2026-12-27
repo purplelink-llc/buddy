@@ -42,9 +42,22 @@ struct SettingsView: View {
                         Toggle("Open at login", isOn: Binding(get: { LoginItem.enabled }, set: { LoginItem.enabled = $0 }))
                         Toggle("Sound when a chat needs you", isOn: $store.soundForAttention)
                         Toggle("Sound when a chat finishes", isOn: $store.soundForDone)
+                        Toggle("Quiet while the microphone is in use", isOn: $store.quietOnCalls)
+                        Toggle("Hide chat details", isOn: $store.hideDetails)
+                    } footer: {
+                        Text("Quiet means no sounds, and the list doesn't open by itself. The dog still turns orange. Buddy checks whether the microphone is on and never listens. Hiding details replaces names, commands and answers with plain words, for when you share your screen.")
+                            .font(.caption).foregroundStyle(.secondary)
                     }
                     Section {
-                        Toggle("Continue chats paused by a usage limit", isOn: Binding(
+                        Toggle("Answer questions from Buddy", isOn: Binding(get: { ui.answers }, set: { ui.setAnswers($0) }))
+                            .disabled(!ui.connected)
+                    } footer: {
+                        Text("When Claude asks a question, its choices appear in the list. You can still answer in the chat; the first answer counts. This changes one entry in ~/.claude/settings.json, with a backup beside it.")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                    Section("Keyboard") { ShortcutRow() }
+                    Section {
+                        Toggle("Auto-continue chats paused by a usage limit", isOn: Binding(
                             get: { store.autoContinueOn },
                             set: { on in
                                 store.autoContinueOn = on
@@ -55,7 +68,7 @@ struct SettingsView: View {
                     } header: {
                         Text("Usage limits")
                     } footer: {
-                        Text("About a minute after the limit resets, Buddy types \"continue\" into each paused chat, up to three times. It can't type into a locked Mac or unlock one. Keeping the Mac awake stops the display sleeping, and the Mac locking with it, while chats wait.")
+                        Text("About a minute after the limit resets, Buddy types \"continue\" into each paused chat, up to three times. To leave one chat out, right-click it in the list. Buddy can't type into a locked Mac or unlock one. Keeping the Mac awake stops the display sleeping, and the Mac locking with it, while chats wait.")
                             .font(.caption).foregroundStyle(.secondary)
                     }
                     Section {

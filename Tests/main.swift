@@ -431,10 +431,10 @@ MainActor.assumeIsolated {
     expect(AXN.needed(autoOn: true, continueNow: false, trusted: true) == nil, "ax notice: Auto on and trusted shows nothing")
     expect(AXN.needed(autoOn: false, continueNow: true, trusted: true) == nil, "ax notice: Continue now and trusted shows nothing")
     let axAuto = AXN.needed(autoOn: true, continueNow: false, trusted: false)
-    expect(axAuto != nil && axAuto!.detail.hasPrefix("Auto needs"), "ax notice: Auto on and untrusted shows the notice")
+    expect(axAuto != nil && axAuto!.detail.hasPrefix("Auto-continue needs"), "ax notice: Auto on and untrusted shows the notice")
     let axNow = AXN.needed(autoOn: false, continueNow: true, trusted: false)
     expect(axNow != nil && axNow!.detail.hasPrefix("Continue now needs"), "ax notice: Continue now and untrusted shows the notice")
-    expect(AXN.needed(autoOn: true, continueNow: true, trusted: false)?.detail.hasPrefix("Auto and Continue now") == true, "ax notice: both on and untrusted names both")
+    expect(AXN.needed(autoOn: true, continueNow: true, trusted: false)?.detail.hasPrefix("Auto-continue and Continue now") == true, "ax notice: both on and untrusted names both")
     expect(axAuto?.title == "Buddy can't type: Accessibility is off" && axAuto?.button == "Open Privacy Settings", "ax notice: wording")
     expect(AXN.settingsURL == "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility", "ax notice: opens the Accessibility pane")
     // MARK: Accessibility trust is read at launch and whenever the list opens
@@ -774,6 +774,12 @@ if let hook = ProcessInfo.processInfo.environment["BUDDY_HOOK"] {
     let parsed = HookEvent(data: data, date: Date())
     expect(files.count == 1 && files[0].pathExtension == "json", "hook leaves one complete .json")
     expect(data.count < 200 && parsed?.sessionID == "S-1" && parsed?.name == "PostToolUse", "PostToolUse trimmed to \(data.count) bytes")
+    // The hook ran straight from this test, so the "Claude process" it names is this one.
+    expect(parsed?.process?.pid == getpid() && parsed?.process?.isRunning == true, "hook names the process above it: \(String(describing: parsed?.process))")
+    try! FileManager.default.removeItem(at: files[0])
+    run("PostToolUse", #"{"session_id":"S-1","agent_id":"h-7","hook_event_name":"PostToolUse","tool_response":"x"}"#)
+    let helperFile = try! FileManager.default.contentsOfDirectory(at: inbox, includingPropertiesForKeys: nil)[0]
+    expect(HookEvent(data: try! Data(contentsOf: helperFile), date: Date())?.agent == "h-7", "PostToolUse keeps the helper's id")
     expect(parsed?.host == Host(bundleID: "com.apple.Terminal", desktopSessionID: "local_1x", tty: ""), "header sanitized: \(String(describing: parsed?.host))")
 } else {
     print("skipped hook binary tests (BUDDY_HOOK not set)")
@@ -1148,7 +1154,8 @@ do {
 
 // MARK: auto-continue safety rules (Tests/ContinueTests.swift), on the main actor with a fake clock
 var continueTestsDone = false
-Task { @MainActor in await continueTests(); continueTestsDone = true }
+MainActor.assumeIsolated { triageTests() }  // Tests/TriageTests.swift
+Task { @MainActor in await askTests(); await continueTests(); continueTestsDone = true }
 while !continueTestsDone { RunLoop.main.run(until: Date().addingTimeInterval(0.01)) }
 
 print(failures == 0 ? "all \(checks) checks passed" : "\(failures) of \(checks) checks failed")

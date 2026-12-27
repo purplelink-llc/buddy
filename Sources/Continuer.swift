@@ -108,7 +108,7 @@ struct AccessibilityNotice: Equatable {
     /// the reset). Nil when neither needs to type, or when typing is allowed.
     static func needed(autoOn: Bool, continueNow: Bool, trusted: Bool) -> AccessibilityNotice? {
         guard (autoOn || continueNow), !trusted else { return nil }
-        let feature = autoOn && continueNow ? "Auto and Continue now" : autoOn ? "Auto" : "Continue now"
+        let feature = autoOn && continueNow ? "Auto-continue and Continue now" : autoOn ? "Auto-continue" : "Continue now"
         return AccessibilityNotice(title: "Buddy can't type: Accessibility is off",
                                    detail: "\(feature) needs it to type continue",
                                    button: "Open Privacy Settings")

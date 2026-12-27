@@ -1,5 +1,28 @@
 # Changelog
 
+## 0.15.0
+
+### Added
+- **Answer Claude's questions from the list.** When a chat asks you something, its choices appear under it. Click one, press its number, or write your own answer. The question stays in the chat too, and the first answer counts. If you already use Buddy, turn it on under Settings > General: it adds one entry to `~/.claude/settings.json`, with a backup beside it.
+- **A new character.** The notch now has the purple dog from Buddy's icon. He reads, types, searches or watches a terminal along with your most recent chat, brings a small helper when Claude uses one, and falls asleep when nothing has happened for a minute.
+- **An orange light** runs once around the notch when a chat needs you, and the dog taps the edge. If you miss it, he taps again after 1, 5 and 15 minutes, without a sound.
+- **The answer in the list.** A finished chat shows the first lines of Claude's answer. **Show more** opens up to twelve lines.
+- **Steps and helpers.** A working chat shows how far its plan is ("3 of 5 steps") and how many helpers are at work.
+- **A keyboard shortcut.** Control-Shift-Command-B opens the chat that has waited longest, or shows its question, ready for the number keys. Change it or turn it off in Settings.
+- **Quiet.** Right-click for **Quiet for an Hour** or to mute one chat, or turn on quiet while the microphone is in use. The dog still turns orange.
+- **Hide chat details** replaces names, commands and answers with plain words, for when you share your screen.
+- **Leave a chat out of Auto-continue** by right-clicking it while it is paused.
+
+### Changed
+- "Auto" is now called "Auto-continue".
+- The number beside the dog has a thin bar under it instead of a time. The time left is still on the right of the notch.
+- Rows stay where they are while you point at the list.
+- Buddy uses far less processor time while the dog is on screen. He makes a short move now and then instead of moving all the time.
+
+### Fixed
+- A helper working in the background no longer hides that its chat is waiting for you.
+- A chat whose window was closed partway no longer looks busy. It says "Closed before it finished".
+
 ## 0.14.0
 
 ### Added

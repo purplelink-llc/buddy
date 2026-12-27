@@ -5,9 +5,10 @@ import Darwin
 // while Buddy runs; otherwise this drains stdin and exits.
 //
 // Usage (from settings.json): buddy-hook <EventName>
-// Writes <inbox>/tmp.XXXXXX.json: one header line "host \t desktop-session \t tty",
-// then the JSON Claude sent. PostToolUse is cut to its session id, since Buddy only needs
-// to know the tool ran, and tool output can be megabytes.
+// Writes <inbox>/tmp.XXXXXX.json: one header line "host \t desktop-session \t tty \t process",
+// then the JSON Claude sent. PostToolUse is cut to its session and helper ids, since Buddy
+// only needs to know the tool ran, and tool output can be megabytes. The header ends with
+// the Claude process ("pid:start time"), so Buddy can tell a closed window from a quiet chat.
 
 func env(_ key: String) -> String {
     guard let value = getenv(key) else { return "" }
@@ -37,17 +38,34 @@ func controllingTTY() -> String {
     return tty.hasPrefix("tty") ? tty : ""
 }
 
-/// The first "session_id":"…" value. Claude writes it as the first key, before any tool data.
-func sessionID(in data: [UInt8]) -> String? {
-    let key = Array("\"session_id\":\"".utf8)
+/// The Claude process above this hook (past any shell that started it), as "pid:start time".
+func claudeProcess(from start: pid_t = getppid()) -> String {
+    var pid = start
+    for _ in 0..<6 where pid > 1 {
+        var info = kinfo_proc()
+        var size = MemoryLayout<kinfo_proc>.stride
+        var mib: [Int32] = [CTL_KERN, KERN_PROC, KERN_PROC_PID, pid]
+        guard sysctl(&mib, 4, &info, &size, nil, 0) == 0, size > 0 else { return "" }
+        let name = withUnsafeBytes(of: info.kp_proc.p_comm) { String(decoding: $0.prefix { $0 != 0 }, as: UTF8.self) }
+        if !["sh", "bash", "zsh", "dash", "fish"].contains(name) {
+            return "\(pid):\(info.kp_proc.p_starttime.tv_sec)"
+        }
+        pid = info.kp_eproc.e_ppid
+    }
+    return ""
+}
+
+/// The first "key":"…" id near the start. Claude writes its ids before any tool data.
+func id(_ name: String, in data: [UInt8]) -> String? {
+    let key = Array("\"\(name)\":\"".utf8)
     let limit = min(data.count, 4096)
     guard limit > key.count else { return nil }
     for start in 0...(limit - key.count) where data[start..<start + key.count].elementsEqual(key) {
         var end = start + key.count
-        var id: [UInt8] = []
-        while end < limit, data[end] != UInt8(ascii: "\"") { id.append(data[end]); end += 1 }
-        let allowed = id.allSatisfy { ($0 >= 48 && $0 <= 57) || ($0 >= 65 && $0 <= 90) || ($0 >= 97 && $0 <= 122) || $0 == 45 || $0 == 95 }
-        return allowed && !id.isEmpty && id.count <= 128 ? String(decoding: id, as: UTF8.self) : nil
+        var found: [UInt8] = []
+        while end < limit, data[end] != UInt8(ascii: "\"") { found.append(data[end]); end += 1 }
+        let allowed = found.allSatisfy { ($0 >= 48 && $0 <= 57) || ($0 >= 65 && $0 <= 90) || ($0 >= 97 && $0 <= 122) || $0 == 45 || $0 == 95 }
+        return allowed && !found.isEmpty && found.count <= 128 ? String(decoding: found, as: UTF8.self) : nil
     }
     return nil
 }
@@ -68,18 +86,44 @@ var info = stat()
 guard stat(inbox, &info) == 0, (info.st_mode & S_IFMT) == S_IFDIR else { exit(0) }
 
 let event = CommandLine.arguments.count > 1 ? CommandLine.arguments[1] : ""
-if event == "PostToolUse", let id = sessionID(in: payload) {
-    payload = Array("{\"hook_event_name\":\"PostToolUse\",\"session_id\":\"\(id)\"}".utf8)
+if event == "PostToolUse", let session = id("session_id", in: payload) {
+    let agent = id("agent_id", in: payload).map { ",\"agent_id\":\"\($0)\"" } ?? ""
+    payload = Array("{\"hook_event_name\":\"PostToolUse\",\"session_id\":\"\(session)\"\(agent)}".utf8)
 }
-
-let header = [env("__CFBundleIdentifier"), env("CLAUDE_CODE_HOST_SESSION_ID"), controllingTTY()]
-    .joined(separator: "\t") + "\n"
 
 var template = Array((inbox + "/tmp.XXXXXX").utf8CString)
 let fd = mkstemp(&template)
 guard fd >= 0 else { exit(0) }
+// "Answer" is a second entry for PermissionRequest, for Claude's questions only: it names the reply it waits for.
+let answerID = event == "Answer" ? String(String(cString: template).suffix(6)) : ""
+let header = ([env("__CFBundleIdentifier"), env("CLAUDE_CODE_HOST_SESSION_ID"), controllingTTY(), claudeProcess()]
+    + (answerID.isEmpty ? [] : [answerID, claudeProcess(from: getpid())])).joined(separator: "\t") + "\n"
 let ok = writeAll(fd, Array(header.utf8)) && writeAll(fd, payload)
 close(fd)
 let tmp = String(cString: template)
 if ok { rename(tmp, tmp + ".json") } else { unlink(tmp) }
-exit(0)
+guard ok, !answerID.isEmpty else { exit(0) }
+
+// Wait for Buddy's reply and pass it on. The question is on screen in the chat meanwhile. Escape there makes Claude
+// Code stop this process; an answer there does not, so Buddy then sends an empty reply. It also leaves, saying nothing, when Buddy quits (the folder goes) or Claude does.
+let reply = inbox + "/answer." + answerID
+let folder = open(inbox, O_EVTONLY)
+let queue = kqueue()
+guard folder >= 0, queue >= 0 else { exit(0) }
+var change = kevent(ident: UInt(folder), filter: Int16(EVFILT_VNODE), flags: UInt16(EV_ADD | EV_CLEAR),
+                    fflags: UInt32(NOTE_WRITE | NOTE_DELETE | NOTE_RENAME), data: 0, udata: nil)
+guard kevent(queue, &change, 1, nil, 0, nil) == 0 else { exit(0) }
+while true {
+    let file = open(reply, O_RDONLY)
+    if file >= 0 {
+        // Whoever removes the file owns the answer, so Buddy never calls one undelivered that was used.
+        guard unlink(reply) == 0 else { exit(0) }
+        dup2(file, STDIN_FILENO)
+        _ = writeAll(STDOUT_FILENO, readStdin())
+        exit(0)
+    }
+    guard stat(inbox, &info) == 0, !claudeProcess().isEmpty else { exit(0) }
+    var happened = kevent()
+    var wait = timespec(tv_sec: 5, tv_nsec: 0)
+    kevent(queue, nil, 0, &happened, 1, &wait)
+}
