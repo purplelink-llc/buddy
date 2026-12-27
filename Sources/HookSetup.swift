@@ -29,7 +29,18 @@ struct HookSetup {
     func connect() throws {
         guard let bundledHook else { throw SetupError.missingHook }
         try installHook(from: bundledHook)
-        try write(Self.merged(try readSettings()))
+        let settings = try readSettings()
+        // A repair keeps your choice; a first connection includes answering (Settings turns it off).
+        try write(Self.merged(settings, answers: Self.hasBuddy(settings) ? Self.hasAnswers(settings) : true))
+    }
+
+    /// Whether Claude's questions can be answered from Buddy: one more entry, which waits for your answer.
+    var answers: Bool { ((try? readSettings()).map(Self.hasAnswers)) ?? false }
+
+    func setAnswers(_ on: Bool) throws {
+        let settings = try readSettings()
+        guard Self.hasBuddy(settings) else { return }
+        try write(Self.merged(settings, answers: on))
     }
 
     func disconnect() throws {
@@ -115,6 +126,11 @@ struct HookSetup {
         return hooks.values.contains { ($0 as? [Any])?.contains(where: isBuddy) == true }
     }
 
+    static func hasAnswers(_ settings: [String: Any]) -> Bool {
+        let groups = (settings["hooks"] as? [String: Any])?["PermissionRequest"] as? [[String: Any]] ?? []
+        return groups.contains { isBuddy($0) && $0["matcher"] as? String == "AskUserQuestion" }
+    }
+
     static func unmerged(_ settings: [String: Any]) -> [String: Any] {
         var settings = settings
         var hooks = settings["hooks"] as? [String: Any] ?? [:]
@@ -126,12 +142,20 @@ struct HookSetup {
         return settings
     }
 
-    static func merged(_ settings: [String: Any]) -> [String: Any] {
+    /// How long a question waits for Buddy, in seconds. The chat can answer it all along, and after.
+    static let answerTimeout = 6 * 3600
+
+    static func merged(_ settings: [String: Any], answers: Bool = false) -> [String: Any] {
         var settings = unmerged(settings)
         var hooks = settings["hooks"] as? [String: Any] ?? [:]
         for event in events {
             let entry: [String: Any] = ["hooks": [["type": "command", "command": command(for: event), "timeout": 5]]]
             hooks[event] = (hooks[event] as? [Any] ?? []) + [entry]
+        }
+        if answers {
+            let entry: [String: Any] = ["matcher": "AskUserQuestion",
+                                        "hooks": [["type": "command", "command": command(for: "Answer"), "timeout": answerTimeout]]]
+            hooks["PermissionRequest"] = (hooks["PermissionRequest"] as? [Any] ?? []) + [entry]
         }
         settings["hooks"] = hooks
         return settings

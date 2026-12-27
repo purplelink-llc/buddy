@@ -46,7 +46,10 @@ struct NotchGeometry: Equatable {
 final class UIState: ObservableObject {
     @Published var geometry: NotchGeometry
     @Published var hovering = false {
-        didSet { listStateChanged() }
+        didSet {
+            store.holdOrder(hovering)
+            listStateChanged()
+        }
     }
     /// Whether Buddy may type into other apps. Checked at launch and each time the list opens
     /// (hover, auto-open for a waiting session, setup banner), then every 2 s while it stays open.
@@ -71,6 +74,7 @@ final class UIState: ObservableObject {
         }
         forward = store.objectWillChange.sink { [weak self] in
             self?.objectWillChange.send()
+            DispatchQueue.main.async { self?.dropKeysIfDone() }
             // The store changes just before `expanded` does; look once it has settled.
             DispatchQueue.main.async { self?.listStateChanged() }
         }
@@ -86,6 +90,12 @@ final class UIState: ObservableObject {
     var setAutomaticUpdates: ((Bool) -> Void)?
     @Published var automaticUpdates = true
     @Published private(set) var connected = true
+    /// Claude's questions can be answered from the list.
+    @Published private(set) var answers = false
+    func setAnswers(_ on: Bool) {
+        do { try setup.setAnswers(on) } catch { Log.note("could not change answering: \(error)") }
+        refreshConnection()
+    }
     @Published private(set) var hookHealth: HookSetup.Health = .healthy
     private var healthSignature = ""
     private var repairDismissed = false
@@ -109,6 +119,7 @@ final class UIState: ObservableObject {
 
     func refreshConnection() {
         connected = setup.isConnected
+        answers = setup.answers
         let health = setup.health
         if health != hookHealth {
             if health.needsRepair { repairDismissed = false }
@@ -158,7 +169,7 @@ final class UIState: ObservableObject {
     }
 
     /// Opens on hover, and on its own for a while when a session needs you or finishes.
-    var expanded: Bool { hovering || store.peek != nil || showSetup }
+    var expanded: Bool { hovering || glance || takesKeys || store.peek != nil || showSetup }
     /// Hidden entirely while nothing is going on; always there once usage is known.
     var shown: Bool { expanded || store.hasNews || showsUsage }
 
@@ -178,8 +189,77 @@ final class UIState: ObservableObject {
     var size: CGSize {
         guard expanded else { return CGSize(width: collapsedWidth, height: geometry.barHeight) }
         return CGSize(width: max(collapsedWidth, 420),
-                      height: geometry.barHeight + usageSpace + bannerSpace + RowLayout.listHeight(rows: store.ordered.count) + 8 + Self.footerHeight)
+                      height: geometry.barHeight + usageSpace + bannerSpace + RowLayout.listHeight(rowHeights, tallest: questionHeight) + 8 + Self.footerHeight)
     }
+
+    /// The finished chat whose answer is opened out in the list.
+    @Published var openAnswer: String?
+    func rowHeight(_ s: Session) -> CGFloat {
+        if let q = store.question(s)?.question { return RowLayout.height + cardHeight(q) + 10 }
+        return RowLayout.height(answerLines: answerLines(store.text(for: s).preview), open: openAnswer == s.id)
+    }
+
+    // MARK: Claude's question
+
+    static let questionLines = 5, detailLines = 2
+    private var cardWidth: CGFloat { max(collapsedWidth, 420) - 16 - 16 - 17 }
+    func questionTextHeight(_ q: Ask.Question) -> CGFloat {
+        CGFloat(min(Self.questionLines, lines(q.text, width: cardWidth - 2, size: QuestionCard.textSize, weight: .medium))) * 15 + 2
+    }
+    func optionHeight(_ o: Ask.Option) -> CGFloat {
+        o.detail.isEmpty ? 25 : 27 + CGFloat(min(Self.detailLines, lines(o.detail, width: cardWidth - 40, size: QuestionCard.detailSize))) * 13
+    }
+    private func cardHeight(_ q: Ask.Question) -> CGFloat {
+        questionTextHeight(q) + q.options.reduce(0) { $0 + optionHeight($1) + QuestionCard.spacing } + QuestionCard.spacing + QuestionCard.fieldHeight
+    }
+    private var questionHeight: CGFloat { store.ordered.filter { store.question($0) != nil }.map(rowHeight).max() ?? 0 }
+
+    /// The keyboard goes to the notch: after the shortcut, or a click into the text field. Never by itself.
+    @Published var takesKeys = false {
+        didSet { if takesKeys != oldValue { onTakesKeys?(takesKeys) } }
+    }
+    /// Makes the panel the key window, or gives the keyboard back (set by the app delegate).
+    var onTakesKeys: ((Bool) -> Void)?
+    private func dropKeysIfDone() {
+        if takesKeys, !store.ordered.contains(where: { store.question($0) != nil }) { takesKeys = false }
+    }
+
+    /// How many lines an answer takes in the list. Measured once per answer.
+    func answerLines(_ text: String) -> Int {
+        text.isEmpty ? 0 : lines(text, width: cardWidth - 4, size: 11)
+    }
+    private func lines(_ text: String, width: CGFloat, size: CGFloat, weight: NSFont.Weight = .regular) -> Int {
+        let key = "\(size)|\(width)|\(text)"
+        if let known = measured[key] { return known }
+        let font = NSFont.systemFont(ofSize: size, weight: weight)
+        let box = (text as NSString).boundingRect(with: NSSize(width: width, height: 4000), options: .usesLineFragmentOrigin,
+                                                  attributes: [.font: font])
+        let lines = max(1, Int((box.height / (font.ascender - font.descender + font.leading)).rounded()))
+        if measured.count > 60 { measured.removeAll() }
+        measured[key] = lines
+        return lines
+    }
+    private var measured: [String: Int] = [:]
+    private var rowHeights: [CGFloat] { store.ordered.map(rowHeight) }
+
+    /// The keyboard shortcut: opens the chat that has waited longest. When that chat asks a question you can answer
+    /// here, or nothing waits, it shows the list instead.
+    func openNext() {
+        if takesKeys { takesKeys = false; return }
+        if let next = store.nextUp {
+            guard store.question(next) != nil else { store.open(next.id); return }
+            takesKeys = true
+            return
+        }
+        glance = true
+        glanceTask?.cancel()
+        glanceTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(4))
+            if !Task.isCancelled { self?.glance = false }
+        }
+    }
+    @Published private var glance = false
+    private var glanceTask: Task<Void, Never>?
 
     /// The plan-usage rows at the top of the open list: one line per window (session, week), never wrapped.
     static let usageRowHeight: CGFloat = 20
@@ -272,7 +352,7 @@ final class UIState: ObservableObject {
         guard expanded else { return nil }
         let rows = store.ordered
         return RowLayout.index(atDistanceIntoList: y - geometry.barHeight - usageSpace - bannerSpace, scrolled: listScrolled,
-                               count: rows.count)
+                               heights: rowHeights)
             .map { rows[$0].id }
     }
 
@@ -287,7 +367,9 @@ final class UIState: ObservableObject {
 }
 
 final class NotchPanel: NSPanel {
-    override var canBecomeKey: Bool { false }
+    /// Only while you answer a question; otherwise clicks never take the keyboard from the app you are in.
+    var takesKeys = false
+    override var canBecomeKey: Bool { takesKeys }
     override var canBecomeMain: Bool { false }
 }
 

@@ -12,127 +12,99 @@ extension Mood {
     }
 }
 
-/// The little guy: a purple Lab/Chow pup's face with upright triangle ears. Glances around
-/// while Claude works, hops when it needs you, smiles with his tongue out when it is done,
-/// blinks when idle.
-struct Guy: View {
-    let mood: Mood
-    let size: CGFloat
-    /// Hop eagerly; after the first seconds a waiting guy hops only now and then.
-    var urgent = false
-
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var blink = false
-    @State private var look: CGFloat = 0
-    @State private var hop = false
-
-    private let fur = Color(red: 0.64, green: 0.50, blue: 0.90)
-    private let furShade = Color(red: 0.50, green: 0.36, blue: 0.80)
-    private let light = Color(red: 0.88, green: 0.81, blue: 0.98)
-    private let ink = Color(red: 0.13, green: 0.09, blue: 0.20)
-
-    var body: some View {
-        let s = size
-        ZStack {
-            ear.position(x: s * 0.25, y: s * 0.25)
-            ear.scaleEffect(x: -1).position(x: s * 0.75, y: s * 0.25)
-            RoundedRectangle(cornerRadius: s * 0.34, style: .continuous)
-                .fill(LinearGradient(colors: [fur, furShade], startPoint: .top, endPoint: .bottom))
-                .frame(width: s * 0.94, height: s * 0.72)
-                .position(x: s * 0.5, y: s * 0.62)
-            if mood == .done {  // over the head, under the muzzle, so it hangs out from under it
-                Capsule().fill(Color(red: 0.98, green: 0.47, blue: 0.58))
-                    .frame(width: s * 0.13, height: s * 0.16)
-                    .position(x: s * 0.5, y: s * 0.91)
-            }
-            Ellipse().fill(light)
-                .frame(width: s * 0.46, height: s * 0.27)
-                .position(x: s * 0.5, y: s * 0.78)
-            Ellipse().fill(ink)
-                .frame(width: s * 0.17, height: s * 0.11)
-                .position(x: s * 0.5, y: s * 0.70)
-            eye.position(x: s * 0.31 + look * s * 0.025, y: s * 0.54)
-            eye.position(x: s * 0.69 + look * s * 0.025, y: s * 0.54)
-        }
-        .frame(width: s, height: s)
-        .offset(y: hop ? -s * 0.16 : 0)
-        .task(id: "\(mood.rawValue)-\(urgent)-\(reduceMotion)") { await animate() }
-    }
-
-    /// A short triangle ear pointing straight up, with a lighter inside.
-    private var ear: some View {
-        ZStack {
-            Ear().fill(fur)
-            Ear().fill(light.opacity(0.85))
-                .frame(width: size * 0.16, height: size * 0.12)
-                .offset(x: size * 0.01, y: size * 0.035)
-        }
-        .frame(width: size * 0.34, height: size * 0.25)
-    }
-
-    @ViewBuilder private var eye: some View {
-        if mood == .done {
-            HappyEye().stroke(ink, style: StrokeStyle(lineWidth: size * 0.06, lineCap: .round))
-                .frame(width: size * 0.15, height: size * 0.08)
-        } else {
-            let d = size * (mood == .attention ? 0.16 : 0.13)
-            Circle().fill(ink)
-                .frame(width: d, height: d)
-                .overlay(Circle().fill(.white).frame(width: d * 0.36, height: d * 0.36)
-                    .offset(x: -d * 0.18, y: -d * 0.18))
-                .scaleEffect(y: blink ? 0.12 : 1)
-        }
-    }
-
-    private func animate() async {
-        look = 0
-        hop = false
-        blink = false
-        guard !reduceMotion else { return }  // the face still changes with the mood
-        if mood == .done { await jump() }
-        while !Task.isCancelled {
-            switch mood {
-            case .working:
-                withAnimation(.easeInOut(duration: 0.35)) { look = [-1, 0, 1].randomElement()! }
-                await pause(.random(in: 1.0...2.2))
-                if Bool.random() { await doBlink() }
-            case .attention:
-                await jump()
-                await pause(urgent ? 1.4 : 6)
-            case .idle, .done, .paused:
-                await pause(.random(in: 3...6))
-                await doBlink()
-            }
-        }
-    }
-
-    private func jump() async {
-        withAnimation(.easeOut(duration: 0.16)) { hop = true }
-        await pause(0.16)
-        withAnimation(.spring(response: 0.3, dampingFraction: 0.45)) { hop = false }
-        await pause(0.3)
-    }
-
-    private func doBlink() async {
-        withAnimation(.easeIn(duration: 0.07)) { blink = true }
-        await pause(0.1)
-        withAnimation(.easeOut(duration: 0.1)) { blink = false }
-    }
-
-    private func pause(_ seconds: Double) async {
-        try? await Task.sleep(for: .seconds(seconds))
-    }
+// The dog's parts. Each fills the same square; points are in hundredths of its side.
+private extension CGRect {
+    func at(_ x: CGFloat, _ y: CGFloat) -> CGPoint { CGPoint(x: minX + width * x / 100, y: minY + height * y / 100) }
 }
 
-/// An upright triangle with a softly rounded tip and base corners.
+/// The left ear. The right one is its mirror image.
 struct Ear: Shape {
     func path(in r: CGRect) -> Path {
         var p = Path()
-        p.move(to: CGPoint(x: r.minX, y: r.maxY))
-        p.addLine(to: CGPoint(x: r.midX - r.width * 0.08, y: r.minY + r.height * 0.08))
-        p.addQuadCurve(to: CGPoint(x: r.midX + r.width * 0.08, y: r.minY + r.height * 0.08),
-                       control: CGPoint(x: r.midX, y: r.minY - r.height * 0.04))
-        p.addLine(to: CGPoint(x: r.maxX, y: r.maxY))
+        p.move(to: r.at(12, 40))
+        p.addLine(to: r.at(19, 6))
+        p.addQuadCurve(to: r.at(26, 5), control: r.at(21.5, 1))
+        p.addLine(to: r.at(42, 24))
+        p.closeSubpath()
+        return p
+    }
+}
+
+struct EarInside: Shape {
+    func path(in r: CGRect) -> Path {
+        var p = Path()
+        p.move(to: r.at(19, 32))
+        p.addLine(to: r.at(23, 14))
+        p.addQuadCurve(to: r.at(26, 13.5), control: r.at(24, 11.5))
+        p.addLine(to: r.at(34, 25))
+        p.closeSubpath()
+        return p
+    }
+}
+
+/// The head with its soft tufts: one side, then the same points mirrored back up the other.
+struct Coat: Shape {
+    /// (control x, control y, end x, end y) from the top centre round to the chin.
+    private static let side: [(CGFloat, CGFloat, CGFloat, CGFloat)] = [
+        (47, 18, 43, 17), (43, 20, 42, 21), (36, 19, 30, 21), (22, 24, 17, 31), (12, 32, 8, 35), (10, 38, 11, 41),
+        (6, 46, 3, 53), (6, 54, 8, 56), (4, 62, 4, 69), (8, 69, 10, 70), (10, 77, 14, 83), (17, 81, 20, 82),
+        (24, 89, 32, 93), (34, 90, 37, 91), (43, 97, 50, 98),
+    ]
+
+    func path(in r: CGRect) -> Path {
+        var p = Path()
+        p.move(to: r.at(50, 22))
+        for c in Self.side { p.addQuadCurve(to: r.at(c.2, c.3), control: r.at(c.0, c.1)) }
+        for i in Self.side.indices.reversed() {
+            let end = i == 0 ? (50, 22) : (Self.side[i - 1].2, Self.side[i - 1].3)
+            p.addQuadCurve(to: r.at(100 - end.0, end.1), control: r.at(100 - Self.side[i].0, Self.side[i].1))
+        }
+        p.closeSubpath()
+        return p
+    }
+}
+
+/// The light muzzle, with a tuft on each cheek.
+struct Muzzle: Shape {
+    func path(in r: CGRect) -> Path {
+        var p = Path()
+        p.move(to: r.at(50, 56))
+        p.addCurve(to: r.at(25, 73), control1: r.at(38, 56), control2: r.at(27, 64))
+        p.addLine(to: r.at(20, 75))
+        p.addLine(to: r.at(26, 79))
+        p.addLine(to: r.at(24, 85))
+        p.addLine(to: r.at(32, 85))
+        p.addCurve(to: r.at(50, 92), control1: r.at(38, 91), control2: r.at(44, 92))
+        p.addCurve(to: r.at(68, 85), control1: r.at(56, 92), control2: r.at(62, 91))
+        p.addLine(to: r.at(76, 85))
+        p.addLine(to: r.at(74, 79))
+        p.addLine(to: r.at(80, 75))
+        p.addLine(to: r.at(75, 73))
+        p.addCurve(to: r.at(50, 56), control1: r.at(73, 64), control2: r.at(62, 56))
+        p.closeSubpath()
+        return p
+    }
+}
+
+struct Smile: Shape {
+    func path(in r: CGRect) -> Path {
+        var p = Path()
+        p.move(to: r.at(35, 78))
+        p.addQuadCurve(to: r.at(50, 78), control: r.at(43, 85))
+        p.addQuadCurve(to: r.at(65, 78), control: r.at(57, 85))
+        p.move(to: r.at(50, 74))
+        p.addLine(to: r.at(50, 78))
+        return p
+    }
+}
+
+struct Tongue: Shape {
+    func path(in r: CGRect) -> Path {
+        var p = Path()
+        p.move(to: r.at(42.5, 81.5))
+        p.addQuadCurve(to: r.at(57.5, 81.5), control: r.at(50, 78))
+        p.addLine(to: r.at(57, 88))
+        p.addQuadCurve(to: r.at(43, 88), control: r.at(50, 97))
         p.closeSubpath()
         return p
     }
@@ -183,6 +155,8 @@ struct PillView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .animation(reduceMotion ? nil : .spring(response: 0.35, dampingFraction: 0.82), value: ui.shown)
         .animation(reduceMotion ? nil : .spring(response: 0.35, dampingFraction: 0.82), value: ui.expanded)
+        .animation(reduceMotion ? nil : .spring(response: 0.32, dampingFraction: 0.86), value: ui.openAnswer)
+        .animation(reduceMotion ? nil : .spring(response: 0.32, dampingFraction: 0.86), value: store.ordered.map(\.id))
         .environment(\.colorScheme, .dark)
     }
 
@@ -190,21 +164,33 @@ struct PillView: View {
         let size = ui.size
         return VStack(spacing: 0) {
             header.frame(height: ui.geometry.barHeight)
-            if ui.expanded { rows; footer }
+            if ui.expanded {
+                VStack(spacing: 0) { rows; footer }
+                    .transition(reduceMotion ? .opacity : .asymmetric(
+                        insertion: .offset(y: -10).combined(with: .opacity).animation(.easeOut(duration: 0.2).delay(0.04)),
+                        removal: .opacity.animation(.easeIn(duration: 0.1))))
+            }
         }
         .frame(width: size.width, height: size.height, alignment: .top)
         .background(.black)
         .clipShape(NotchShape(radius: ui.expanded ? 18 : 10))
+        .overlay(EdgeLight(nudge: store.nudge, radius: ui.expanded ? 18 : 10))
         .contentShape(Rectangle())
         .contextMenu { menu }
     }
+
+    static let dogInset: CGFloat = 8
+    /// Set by the demo renderer, which cannot wait for him to doze off.
+    nonisolated(unsafe) static var asleepForImages = false
 
     private var header: some View {
         // Each ear is the space beside the notch (46 or 84 pt); nothing reaches under the camera.
         HStack(spacing: 0) {
             HStack(spacing: 0) {
-                Guy(mood: store.overallMood, size: ui.geometry.barHeight * 0.66, urgent: store.peek != nil)
-                    .padding(.leading, 12)
+                Guy(mood: store.overallMood, work: store.currentWork, size: ui.geometry.barHeight * 0.66,
+                    nudge: store.nudge, celebration: store.celebration, watched: ui.hovering,
+                    asleep: Self.asleepForImages)
+                    .padding(.leading, Self.dogInset)
                 if let shown = store.shownUsage {
                     usageBadge(shown.window, week: shown.isWeek, exact: store.usage?.exact == true)
                 }
@@ -263,9 +249,17 @@ struct PillView: View {
     private var footer: some View {
         HStack(spacing: 6) {
             Text(showsPace ? "Line: time passed. Arrow: where this rate ends."
-                 : store.ordered.isEmpty ? "" : "Click a chat to open it. Swipe to clear it.")
+                 : store.ordered.isEmpty ? "" : "Click a chat to open it. Right-click for more.")
                 .font(.system(size: 10)).foregroundStyle(Self.quiet).lineLimit(1).minimumScaleFactor(0.9)
             Spacer(minLength: 4)
+            if let until = store.quietUntil {
+                Button { store.quietUntil = nil } label: {
+                    Label("Quiet until \(until.formatted(date: .omitted, time: .shortened))", systemImage: "bell.slash.fill")
+                        .font(.system(size: 10.5, weight: .medium)).foregroundStyle(.orange).lineLimit(1).fixedSize()
+                        .frame(height: 20).contentShape(Rectangle())
+                }
+                .buttonStyle(.plain).help("Click to let Buddy make sounds and open by itself again")
+            }
             Button { ui.openSettings?() } label: {
                 Label("Settings", systemImage: "gearshape").font(.system(size: 10.5, weight: .medium))
                     .foregroundStyle(Color.white.opacity(0.8))
@@ -296,6 +290,8 @@ struct PillView: View {
                 .help("Chats stopped by a dropped connection; Buddy retries them when you're back online")
         } else if store.unseenDoneCount > 0 {
             HStack(spacing: 3) {
+                // Something finished, but not everything: the blue dot stays.
+                if store.workingCount > 0 { Circle().fill(Mood.working.color).frame(width: 7, height: 7) }
                 Image(systemName: "checkmark").font(.system(size: 11, weight: .bold))
                 if store.unseenDoneCount > 1 {
                     Text("\(store.unseenDoneCount)").font(.system(size: 11, weight: .semibold, design: .rounded))
@@ -312,8 +308,8 @@ struct PillView: View {
         }
     }
 
-    /// Usage beside the Guy, always on: the session ("≈65%") or, when chosen, the week ("W 41%"), over the pace
-    /// ("→130%", orange when it would run out first; exact readings only) or else the reset ("2:20", "Thu").
+    /// Usage beside the Guy, always on: the session ("≈65%") or, when chosen, the week ("W 41%"), over a thin bar,
+    /// or over an orange "→130%" when the window would run out before it resets (exact readings only).
     private func usageBadge(_ w: UsageReading.Window, week: Bool, exact: Bool) -> some View {
         let pace = exact ? self.pace(w, week: week) : nil
         return VStack(alignment: .leading, spacing: 0) {
@@ -322,25 +318,27 @@ struct PillView: View {
                 Text("\(exact ? "" : "≈")\(Int(w.percent.rounded()))%").foregroundStyle(Self.usageTint(w.percent))
             }
             .font(.system(size: 11, weight: .semibold).monospacedDigit())
-            if let pace {
+            if let pace, pace.runsOutAt != nil {
                 // Two views, not one joined text: that was cut to "→12…" here, and its triangle lost its color.
                 HStack(spacing: 1) {
-                    if pace.runsOutAt != nil { Image(systemName: "exclamationmark.triangle.fill").font(.system(size: 7)) }
+                    Image(systemName: "exclamationmark.triangle.fill").font(.system(size: 7))
                     Text("→\(Int(pace.projected.rounded()))%").font(.system(size: 9, weight: .semibold).monospacedDigit())
                 }
-                .foregroundStyle(pace.runsOutAt != nil ? AnyShapeStyle(.orange) : AnyShapeStyle(.secondary))
+                .foregroundStyle(.orange)
                 .fixedSize()
-            } else if let reset = w.resetsAt, reset > Date() {
-                Text(week ? reset.formatted(.dateTime.weekday(.abbreviated))
-                          : reset.formatted(.dateTime.hour(.defaultDigits(amPM: .omitted)).minute()))
-                    .font(.system(size: 9, weight: .medium).monospacedDigit())
-                    .foregroundStyle(.secondary)
+            } else {
+                Capsule().fill(Color.white.opacity(0.2)).frame(width: 30, height: 3)
+                    .overlay(alignment: .leading) {
+                        Capsule().fill(w.percent >= 70 ? Self.usageTint(w.percent) : Mood.working.color)
+                            .frame(width: max(3, 30 * min(w.percent, 100) / 100), height: 3)
+                    }
+                    .padding(.top, 1)
             }
         }
         .lineLimit(1)
         .minimumScaleFactor(0.8)
-        // The left ear is 84 pt: 12 + the Guy + this, clear of the camera.
-        .frame(maxWidth: ui.earWidth - 12 - ui.geometry.barHeight * 0.66 - 12, alignment: .leading)
+        // The left ear is 84 pt: the dog, his prop and this, clear of the camera.
+        .frame(maxWidth: ui.earWidth - Self.dogInset - ui.geometry.barHeight * 0.66 * 1.5 - 7, alignment: .leading)
         .padding(.leading, 5)
         .help(badgeHelp(w, week: week, exact: exact, pace: pace))
     }
@@ -429,7 +427,7 @@ struct PillView: View {
                 store.autoContinueOn.toggle()
                 if store.autoContinueOn { Continuer.askToType() }
             } label: {
-                Label("Auto", systemImage: store.autoContinueOn ? "checkmark.circle.fill" : "circle")
+                Label("Auto-continue", systemImage: store.autoContinueOn ? "checkmark.circle.fill" : "circle")
             }
             .buttonStyle(.bordered).controlSize(.small)
             .help("Type \"continue\" into chats still paused about a minute after the limit resets")
@@ -450,7 +448,7 @@ struct PillView: View {
         guard store.autoContinueOn else { return "\(chats) · Claude should resume them after the reset" }
         guard Continuer.canType else { return "\(chats) · allow Buddy in Accessibility to type" }
         if let at = store.autoContinueAt {
-            return "\(chats) · Buddy types \"continue\" at \(at.formatted(date: .omitted, time: .shortened))"
+            return "\(chats) · continues at \(at.formatted(date: .omitted, time: .shortened))"
         }
         return "\(chats) · Buddy types \"continue\" after the reset"
     }
@@ -667,7 +665,7 @@ struct PillView: View {
             .scrollIndicators(.automatic)
             .onPreferenceChange(ListScrollKey.self) { ui.listScrolled = $0 }
             .onChange(of: store.peek) { _, id in
-                guard let id else { return }
+                guard let id, !ui.hovering else { return }  // never move a row you are pointing at
                 withAnimation { proxy.scrollTo(id, anchor: .top) }
             }
         }
@@ -694,9 +692,13 @@ struct PillView: View {
                     .contextMenu {
                         Button("Open Chat") { store.open(s.id) }
                         Button("Clear from List") { store.dismiss(s.id) }
+                        Button(s.muted ? "Unmute This Chat" : "Mute This Chat") { store.toggleMute(s.id) }
+                        if s.mood == .paused, s.pauseReason == .limit {
+                            Button(store.isLeftOut(s.id) ? "Include in Auto-continue" : "Leave Out of Auto-continue") { store.toggleLeftOut(s.id) }
+                        }
                     }
-                    .accessibilityElement(children: .ignore)
-                    .accessibilityLabel("\(s.name), \(s.prompt). \(s.mood == .attention ? s.attentionText : s.activity)")
+                    .accessibilityElement(children: store.question(s) == nil ? .ignore : .contain)
+                    .accessibilityLabel(rowLabel(s))
                     .accessibilityAddTraits(.isButton)
                     .accessibilityAction { store.open(s.id) }
                     .accessibilityAction(named: "Clear from List") { store.dismiss(s.id) }
@@ -705,15 +707,23 @@ struct PillView: View {
         }
     }
 
+    private func rowLabel(_ s: Session) -> String {
+        let t = store.text(for: s)
+        return [t.name, t.prompt, t.status, t.steps ?? "", s.muted ? "muted" : "", t.preview].filter { !$0.isEmpty }.joined(separator: ". ")
+    }
+
     private func row(_ s: Session) -> some View {
+        let text = store.text(for: s)
+        let open = ui.openAnswer == s.id
         let alert = s.mood == .attention
         let fresh = s.mood == .done && !s.acknowledged
         return HStack(alignment: .top, spacing: 9) {
             Circle().fill(s.mood.color).frame(width: 8, height: 8).padding(.top, 4)
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 6) {
-                    Text(s.name).font(.system(size: 12, weight: .semibold))
-                    Text(s.prompt).font(.system(size: 11)).foregroundStyle(.secondary)
+                    Text(text.name).font(.system(size: 12, weight: .semibold))
+                    Text(text.prompt).font(.system(size: 11)).foregroundStyle(.secondary)
+                    if s.muted { Image(systemName: "bell.slash.fill").font(.system(size: 8.5)).foregroundStyle(Self.quiet) }
                     Spacer(minLength: 4)
                     if hoveredRow == s.id {
                         Button { store.dismiss(s.id) } label: {
@@ -730,14 +740,43 @@ struct PillView: View {
                     }
                 }
                 .lineLimit(1)
-                Text(alert ? s.attentionText : s.activity)
-                    .font(.system(size: 11.5))
-                    .foregroundStyle(alert ? Color.orange : fresh ? Color.green : Color.white.opacity(0.75))
-                    .lineLimit(1)
+                HStack(spacing: 6) {
+                    Text(text.status)
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(alert ? Color.orange : fresh ? Color.green : Color.white.opacity(0.75))
+                    if s.mood == .paused, store.autoContinueOn, store.isLeftOut(s.id) {
+                        Text("Left out of Auto-continue").font(.system(size: 10)).foregroundStyle(Self.quiet).fixedSize()
+                    }
+                    Spacer(minLength: 0)
+                    if let steps = text.steps {
+                        Text(steps).font(.system(size: 10).monospacedDigit()).foregroundStyle(Self.quiet).fixedSize()
+                    }
+                    if alert, !ui.answers, ui.connected, s.ask == nil, !store.hideDetails, s.attentionText == "Has a question for you" {
+                        Button("Answer from here…") { ui.openSettings?() }
+                            .buttonStyle(.plain).font(.system(size: 10, weight: .medium)).foregroundStyle(Color.white.opacity(0.8))
+                            .fixedSize().help("Turn on “Answer questions from Buddy” in Settings")
+                    }
+                    if ui.answerLines(text.preview) > RowLayout.foldedLines {
+                        Button(open ? "Show less" : "Show more") { ui.openAnswer = open ? nil : s.id }
+                            .buttonStyle(.plain).font(.system(size: 10, weight: .medium)).foregroundStyle(Color.white.opacity(0.8))
+                            .fixedSize()
+                    }
+                }
+                .lineLimit(1)
+                if let (ask, question) = store.question(s) {
+                    QuestionCard(ask: ask, question: question, ui: ui, send: { store.answer(s.id, $0) }, back: { store.answerBack(s.id) })
+                        .id("\(ask.id)-\(ask.answers.count)")
+                        .padding(.top, 4)
+                }
+                if !text.preview.isEmpty {
+                    Text(text.preview).font(.system(size: 11)).foregroundStyle(Color.white.opacity(0.85))
+                        .lineLimit(open ? RowLayout.openLines : RowLayout.foldedLines).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                }
             }
         }
         .padding(.horizontal, 8)
-        .frame(height: RowLayout.height)
+        .padding(.top, 6)
+        .frame(height: ui.rowHeight(s), alignment: .top)
         .background(RoundedRectangle(cornerRadius: 10).fill(alert ? Color.orange.opacity(hoveredRow == s.id ? 0.24 : 0.14)
                                                                  : Color.white.opacity(hoveredRow == s.id ? 0.1 : 0)))
         .contentShape(Rectangle())
@@ -746,6 +785,12 @@ struct PillView: View {
     @ViewBuilder private var menu: some View {
         Button("Settings…") { ui.openSettings?() }
         Button("Clear Finished Chats") { store.clearFinished() }
+        if store.quietUntil == nil {
+            Button("Quiet for an Hour") { store.quietUntil = Date().addingTimeInterval(3600) }
+        } else {
+            Button("Stop Being Quiet") { store.quietUntil = nil }
+        }
+        Toggle("Hide Chat Details", isOn: $store.hideDetails)
         if store.exactUsageOn {
             Toggle("Show Weekly Usage in the Notch", isOn: Binding(
                 get: { store.notchWindow == .week }, set: { store.notchWindow = $0 ? .week : .session }))

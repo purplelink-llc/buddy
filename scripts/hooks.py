@@ -55,6 +55,9 @@ def main():
             command = f'"$HOME/.claude/hooks/buddy-hook" {event}'
             hooks.setdefault(event, []).append(
                 {"hooks": [{"type": "command", "command": command, "timeout": 5}]})
+        # Answering Claude's questions from the notch: waits, while the chat shows the same question.
+        hooks["PermissionRequest"].append({"matcher": "AskUserQuestion", "hooks": [
+            {"type": "command", "command": '"$HOME/.claude/hooks/buddy-hook" Answer', "timeout": 6 * 3600}]})
     else:
         if not hooks:
             del settings["hooks"]

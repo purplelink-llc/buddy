@@ -87,14 +87,33 @@ struct Session: Identifiable {
     /// Auto's last try never reached the chat (screen locked, no Prompt box, another run
     /// busy). Such tries don't count, and unlocking the Mac retries them at once.
     var continueSkipped = false
+    /// What the dog acts out while this chat works, its plan's steps, and the helpers seen lately (id: last seen).
+    var work = Work.thinking
+    var steps = Steps()
+    var helpers: [String: Date] = [:]
+    /// The start of Claude's last message, once it finished.
+    var preview = ""
+    /// The last turn took two minutes or more (a bigger celebration).
+    var longTurn = false
+    /// Which helper asked for you ("" for the chat itself), and since when.
+    var waitingAgent = ""
+    var waitingSince: Date?
+    var process: ClaudeProcess?
+    /// The question it waits on, when Buddy can answer it.
+    var ask: Ask?
+    /// Makes no sound and never opens the list by itself.
+    var muted = false
 
     var name: String { title.isEmpty ? project : title }
 }
 
 /// One Claude Code hook payload, as written by buddy-hook: a header line
-/// "bundle id \t desktop session id \t tty", then the JSON Claude sent.
+/// "bundle id \t desktop session id \t tty \t claude process", then the JSON Claude sent.
 struct HookEvent {
     let host: Host
+    let process: ClaudeProcess?
+    /// Set when the hook that wrote this waits for an answer.
+    let ask: Ask?
     let json: [String: Any]
     let date: Date
 
@@ -106,12 +125,17 @@ struct HookEvent {
             .split(separator: "\t", omittingEmptySubsequences: false).map(String.init)
         func field(_ i: Int) -> String { i < fields.count ? fields[i] : "" }
         host = Host(bundleID: field(0), desktopSessionID: field(1), tty: field(2))
+        process = ClaudeProcess(field(3))
+        ask = json["tool_name"] as? String == "AskUserQuestion"
+            ? Ask(id: field(4), hook: ClaudeProcess(field(5)), input: json["tool_input"] as? [String: Any] ?? [:]) : nil
         self.json = json
         self.date = date
     }
 
     var name: String { json["hook_event_name"] as? String ?? "" }
     var sessionID: String { json["session_id"] as? String ?? "" }
+    /// The helper (subagent) the event happened in, "" for the chat itself.
+    var agent: String { json["agent_id"] as? String ?? "" }
     var cwd: String { json["cwd"] as? String ?? "" }
     var tool: String { json["tool_name"] as? String ?? "" }
     var input: [String: Any] { json["tool_input"] as? [String: Any] ?? [:] }
@@ -133,6 +157,7 @@ final class Store: ObservableObject {
     private let sound: (String) -> Void
     private let now: () -> Date
     private let titles: ChatTitles
+    private let processRuns: (ClaudeProcess) -> Bool
     /// True when the Claude app's chat files exist but none can be read (it changed its format):
     /// titles fall back to folder names, and Settings says so.
     @Published private(set) var chatTitlesUnavailable = false
@@ -156,7 +181,9 @@ final class Store: ObservableObject {
     init(defaults: UserDefaults = .standard,
          sound: @escaping (String) -> Void = { NSSound(named: $0)?.play() },
          now: @escaping () -> Date = Date.init,
-         titles: ChatTitles = ChatTitles()) {
+         titles: ChatTitles = ChatTitles(),
+         processRuns: @escaping (ClaudeProcess) -> Bool = { $0.isRunning }) {
+        self.processRuns = processRuns
         self.defaults = defaults
         self.sound = sound
         self.now = now
@@ -265,7 +292,21 @@ final class Store: ObservableObject {
     private var visible: [Session] { sessions.values.filter { !$0.hidden } }
 
     var ordered: [Session] {
-        visible.sorted { (rank($0), $0.updated) > (rank($1), $1.updated) }
+        guard let held = heldOrder else { return ranked }
+        // While you point at the list its rows stay put; a new chat joins at the bottom.
+        let place = Dictionary(uniqueKeysWithValues: held.enumerated().map { ($1, $0) })
+        return ranked.enumerated().sorted {
+            (place[$0.element.id] ?? held.count + $0.offset) < (place[$1.element.id] ?? held.count + $1.offset)
+        }.map(\.element)
+    }
+
+    /// By what needs you most, whatever the list is showing.
+    private var ranked: [Session] { visible.sorted { (rank($0), $0.updated) > (rank($1), $1.updated) } }
+    private var heldOrder: [String]?
+
+    /// Keeps the rows where they are (the pointer is on the list), or lets them sort again.
+    func holdOrder(_ hold: Bool) {
+        if hold { if heldOrder == nil { heldOrder = ranked.map(\.id) } } else { heldOrder = nil }
     }
 
     /// List order by color: orange (needs you), green (finished, waiting on your reply),
@@ -310,6 +351,11 @@ final class Store: ObservableObject {
         visible.filter { $0.mood != .done || !$0.acknowledged }.map(\.mood).max() ?? .idle
     }
 
+    /// What the dog acts out: the work of the chat that did something last.
+    var currentWork: Work {
+        visible.filter { $0.mood == .working }.max { $0.updated < $1.updated }?.work ?? .thinking
+    }
+
     /// When the newest hook event reached Buddy this run (nil until one does), for Settings.
     private(set) var lastEventAt: Date?
 
@@ -332,6 +378,8 @@ final class Store: ObservableObject {
         s.fromScan = false
         if s.cwd.isEmpty, !e.cwd.isEmpty { s.cwd = e.cwd; s.project = Self.project(e.cwd) }
         if !e.host.bundleID.isEmpty { s.host = e.host }
+        if let process = e.process { s.process = process }
+        if !e.agent.isEmpty { s.helpers[e.agent] = e.date }
         if let path = e.json["transcript_path"] as? String, !path.isEmpty { s.transcriptPath = path }
         s.updated = e.date
         let before = s.mood
@@ -342,27 +390,39 @@ final class Store: ObservableObject {
             // Prompts that are only app-injected <system-reminder> blocks keep the last real one.
             let prompt = Self.oneLine(Self.withoutTags(e.json["prompt"] as? String ?? ""), 60)
             if !prompt.isEmpty { s.prompt = prompt }
+            if s.mood != .working { s.steps = Steps(); s.helpers = [:] }
+            s.preview = ""
+            s.work = .thinking
             if s.mood != .working || s.turnStarted == nil { s.turnStarted = e.date }
             s.activity = "Thinking"
             s.mood = .working
         case "PreToolUse" where e.tool == "AskUserQuestion":
-            flag(&s, "Has a question for you")
+            flag(&s, "Has a question for you", e)
         case "PreToolUse" where e.tool == "ExitPlanMode":
-            flag(&s, "Has a plan for you to review")
+            flag(&s, "Has a plan for you to review", e)
         case "PreToolUse":
+            if e.agent.isEmpty { s.steps.note(e.tool, e.input) }
+            // A helper working on does not mean you have answered the chat, or another helper.
+            if s.mood == .attention, !e.agent.isEmpty, s.waitingAgent != e.agent { break }
+            s.work = e.agent.isEmpty ? Work(tool: e.tool) : .helpers
             s.activity = Self.describe(e.tool, e.input)
             s.mood = .working
         case "PostToolUse":
             // The tool ran, so whatever was waiting on you has been answered.
-            if s.mood == .attention { s.mood = .working; s.activity = "Thinking" }
+            if s.mood == .attention, e.agent.isEmpty || s.waitingAgent == e.agent { s.mood = .working; s.activity = "Thinking"; s.work = .thinking }
+        case "PermissionRequest" where e.tool == "AskUserQuestion":
+            flag(&s, "Has a question for you", e)
+            if let ask = e.ask { s.ask = ask }
+        case "PermissionRequest" where e.tool == "ExitPlanMode":
+            flag(&s, "Has a plan for you to review", e)
         case "PermissionRequest":
-            flag(&s, "Needs your OK: " + Self.describe(e.tool, e.input))
+            flag(&s, "Needs your OK: " + Self.describe(e.tool, e.input), e)
         case "Notification":
             let kind = e.json["notification_type"] as? String ?? ""
             // idle_prompt repeats "waiting for input" after Stop already said so.
             guard kind != "auth_success", kind != "idle_prompt" else { break }
             if s.mood != .attention {
-                flag(&s, Self.oneLine(e.json["message"], 80, fallback: "Needs your attention"))
+                flag(&s, Self.oneLine(e.json["message"], 80, fallback: "Needs your attention"), e)
             }
         case "StopFailure" where e.json["error"] as? String == "rate_limit":
             // "You've hit your session limit · resets 3:30pm (America/Chicago)"
@@ -392,12 +452,15 @@ final class Store: ObservableObject {
             s.turnStarted = nil
         case "StopFailure":
             let error = (e.json["error"] as? String ?? "error").replacingOccurrences(of: "_", with: " ")
-            flag(&s, "Stopped by an API error (\(error))")
+            flag(&s, "Stopped by an API error (\(error))", e)
             s.turnStarted = nil
         case "Stop":
             s.mood = .done
             s.acknowledged = false
             s.activity = s.turnStarted.map { "Finished in \(Self.duration(e.date.timeIntervalSince($0)))" } ?? "Finished"
+            s.preview = Preview.plain(e.json["last_assistant_message"] as? String ?? "")
+            s.longTurn = s.turnStarted.map { e.date.timeIntervalSince($0) >= 120 } ?? false
+            s.helpers = [:]
             s.turnStarted = nil
         default:
             break
@@ -410,7 +473,11 @@ final class Store: ObservableObject {
         refreshTitle(&s, soon: ["SessionStart", "UserPromptSubmit", "Stop"].contains(e.name))
 
         if s.mood != .paused { s.limitResetsAt = nil }
+        if s.mood != .attention { s.waitingSince = nil; s.ask = nil }
 
+        number(s.id)
+        // Claude leaves the hook waiting when you answer in the chat, so let it go.
+        if let old = sessions[s.id]?.ask, !old.sent, old.id != s.ask?.id { onAnswerElsewhere?(old.id) }
         sessions[s.id] = s
         if live, s.mood == .paused, s.pauseReason == .connection, before != .paused {
             onConnectionLost?()  // after saving, so the app sees this chat as stopped
@@ -419,12 +486,16 @@ final class Store: ObservableObject {
         if s.mood == .paused || before == .paused { scheduleLimitTimers() }
         guard live, s.mood != before else { return }
         if s.mood == .attention {
-            if soundForAttention { sound("Ping") }
-            startPeek(s.id, for: Self.attentionPeek)
+            let hush = isQuiet || s.muted
+            if soundForAttention, !hush { sound("Ping") }
+            if !hush { startPeek(s.id, for: Self.attentionPeek) }
+            if !s.muted { nudge += 1; scheduleReminders() }
         }
         if s.mood == .done {
-            if soundForDone { sound("Glass") }
-            startPeek(s.id, for: Self.donePeek)
+            let hush = isQuiet || s.muted
+            if soundForDone, !hush { sound("Glass") }
+            if !hush { startPeek(s.id, for: Self.donePeek) }
+            celebration = Celebration(count: celebration.count + 1, big: s.longTurn)
         }
     }
 
@@ -477,11 +548,128 @@ final class Store: ObservableObject {
         }
     }
 
-    private func flag(_ s: inout Session, _ text: String) {
-        if s.mood != .attention { s.acknowledged = false }
+    private func flag(_ s: inout Session, _ text: String, _ e: HookEvent) {
+        if s.mood != .attention { s.acknowledged = false; s.waitingSince = e.date }
+        s.waitingAgent = e.agent
         s.mood = .attention
         s.attentionText = text
     }
+
+    // MARK: - Answering a question
+
+    /// Hands a finished reply to the waiting hook (set by the app delegate); false when it was too late.
+    var onAnswer: ((Data, String) async -> Bool)?
+    /// The question was settled in the chat: lets the waiting hook end (set by the app delegate).
+    var onAnswerElsewhere: ((String) -> Void)?
+
+    /// The question to show under a chat. None while details are hidden.
+    func question(_ s: Session) -> (ask: Ask, question: Ask.Question)? {
+        guard !hideDetails, s.mood == .attention, let ask = s.ask, !ask.sent, let q = ask.current else { return nil }
+        return (ask, q)
+    }
+
+    func answer(_ id: String, _ text: String) {
+        guard var ask = sessions[id]?.ask, !ask.sent else { return }
+        ask.answer(text)
+        defer { sessions[id]?.ask = ask }
+        guard let reply = ask.reply else { return }
+        ask.sent = true
+        sessions[id]?.attentionText = "Sending your answer"
+        let askID = ask.id
+        Task { [weak self] in
+            let taken = await self?.onAnswer?(reply, askID) ?? false
+            guard let self, self.sessions[id]?.ask?.id == askID else { return }  // Claude has already moved on
+            self.sessions[id]?.ask = nil
+            if taken {
+                self.sessions[id]?.mood = .working
+                self.sessions[id]?.waitingSince = nil
+                self.sessions[id]?.activity = "Thinking"
+            } else {
+                self.sessions[id]?.attentionText = "Buddy's answer didn't arrive. Click to answer in the chat"
+            }
+        }
+    }
+
+    func answerBack(_ id: String) { sessions[id]?.ask?.back() }
+
+    // MARK: - Quiet, private and muted
+
+    /// Goes up when a chat needs you, and again at 1, 5 and 15 minutes: the dog taps and the outline lights once.
+    @Published private(set) var nudge = 0
+    static let reminders: [TimeInterval] = [60, 300, 900]
+    private var reminderTask: Task<Void, Never>?
+
+    struct Celebration: Equatable { var count = 0, big = false }
+    /// Changes when a chat finishes.
+    @Published private(set) var celebration = Celebration()
+
+    private func scheduleReminders() {
+        reminderTask?.cancel()
+        reminderTask = Task { [weak self] in
+            var passed: TimeInterval = 0
+            for at in Self.reminders {
+                try? await Task.sleep(for: .seconds(at - passed))
+                passed = at
+                guard !Task.isCancelled, let self, self.remind() else { return }
+            }
+        }
+    }
+
+    /// One reminder, without sound and without opening the list. False once nothing waits any more.
+    @discardableResult func remind() -> Bool {
+        guard visible.contains(where: { $0.mood == .attention && !$0.muted }) else { return false }
+        if !isQuiet { nudge += 1 }
+        return true
+    }
+
+    /// No sounds and no opening by itself until then. The colors and counts stay.
+    var quietUntil: Date? {
+        get { (defaults.object(forKey: "quietUntil") as? Date).flatMap { $0 > now() ? $0 : nil } }
+        set { defaults.set(newValue, forKey: "quietUntil"); objectWillChange.send() }
+    }
+    /// Also be quiet while the microphone is in use, which is most calls.
+    var quietOnCalls: Bool {
+        get { defaults.bool(forKey: "quietOnCalls") }
+        set { defaults.set(newValue, forKey: "quietOnCalls"); objectWillChange.send() }
+    }
+    /// Asked only when an event arrives (set by the app delegate).
+    var microphoneInUse: () -> Bool = { false }
+    var isQuiet: Bool { quietUntil != nil || (quietOnCalls && microphoneInUse()) }
+
+    func toggleMute(_ id: String) { sessions[id]?.muted.toggle() }
+
+    /// Hides project names, chat titles, commands and answers, for a shared screen.
+    var hideDetails: Bool {
+        get { defaults.bool(forKey: "hideDetails") }
+        set { defaults.set(newValue, forKey: "hideDetails"); objectWillChange.send() }
+    }
+    private var numbers: [String: Int] = [:]
+    private func number(_ id: String) {
+        if numbers[id] == nil { numbers[id] = (numbers.values.max() ?? 0) + 1 }
+    }
+
+    /// What the list says about a chat.
+    struct RowText: Equatable { var name = "", prompt = "", status = "", preview = "", steps: String? }
+
+    func text(for s: Session) -> RowText {
+        let helpers = s.mood == .working ? s.helpers.values.filter { now().timeIntervalSince($0) < Self.helperQuiet }.count : 0
+        let counts = [s.mood >= .working ? s.steps.text : nil, helpers > 0 ? "\(helpers) helper\(helpers == 1 ? "" : "s")" : nil]
+            .compactMap { $0 }
+        let steps = counts.isEmpty ? nil : counts.joined(separator: " · ")
+        guard hideDetails else {
+            return RowText(name: s.name, prompt: s.prompt, status: s.mood == .attention ? s.attentionText : s.activity,
+                           preview: s.mood == .done ? s.preview : "", steps: steps)
+        }
+        let status: String
+        switch s.mood {
+        case .attention: status = "Needs you"
+        case .working: status = "Working"
+        default: status = s.activity  // "Finished in 3m", "Paused by your usage limit": nothing private
+        }
+        return RowText(name: "Chat \(numbers[s.id] ?? 0)", status: status, steps: steps)
+    }
+    /// A helper that has used no tool for this long is no longer counted.
+    static let helperQuiet: TimeInterval = 120
 
     private func startPeek(_ id: String, for seconds: TimeInterval) {
         peek = id
@@ -545,9 +733,15 @@ final class Store: ObservableObject {
 
     func checkQuietSessions() {
         let now = now()
+        for s in sessions.values {
+            // Pressing Escape in the chat ends the hook without a word.
+            if let ask = s.ask, !ask.sent, let hook = ask.hook, !processRuns(hook) { sessions[s.id]?.ask = nil }
+        }
         for var s in sessions.values where s.mood >= .working && now.timeIntervalSince(s.updated) > 10 {
             if Transcript.wasInterrupted(at: s.transcriptPath) {
                 s.activity = "Interrupted"
+            } else if let process = s.process, !processRuns(process) {
+                s.activity = "Closed before it finished"
             } else if s.mood == .working,
                       now.timeIntervalSince(max(s.updated, Transcript.modified(s.transcriptPath) ?? s.updated)) > 30 * 60 {
                 s.activity = "No activity for 30 min"
@@ -625,8 +819,21 @@ final class Store: ObservableObject {
     /// Auto leaves alone chats whose limit reset longer ago than this (likely abandoned).
     static let autoContinueWindow: TimeInterval = 12 * 3600
 
+    /// Chats you told Auto-continue to leave alone (kept across launches, the newest 200).
+    private var leftOut: [String] {
+        get { defaults.stringArray(forKey: "autoContinueLeftOut") ?? [] }
+        set { defaults.set(Array(newValue.suffix(200)), forKey: "autoContinueLeftOut") }
+    }
+    func isLeftOut(_ id: String) -> Bool { leftOut.contains(id) }
+    func toggleLeftOut(_ id: String) {
+        leftOut = isLeftOut(id) ? leftOut.filter { $0 != id } : leftOut + [id]
+        objectWillChange.send()
+        scheduleLimitTimers()
+    }
+
     /// When Auto should next act on this chat, or nil when it should not.
     func autoDue(_ s: Session) -> Date? {
+        guard !isLeftOut(s.id) else { return nil }
         guard let reset = s.limitResetsAt, s.continueAttempts < Self.maxContinueAttempts else { return nil }
         let first = reset.addingTimeInterval(Self.continueDelay(for: s.host))
         guard now().timeIntervalSince(first) < Self.autoContinueWindow else { return nil }
@@ -699,6 +906,7 @@ final class Store: ObservableObject {
             } else if f.mood == .paused, f.pauseReason == .limit {
                 Log.note("found paused chat \(f.name), resets \(f.limitResetsAt.map { $0.formatted(date: .abbreviated, time: .shortened) } ?? "at an unknown time")")
             }
+            number(f.id)
             sessions[f.id] = adopted
         }
         expire()
@@ -766,7 +974,14 @@ final class Store: ObservableObject {
 
     /// Clicking the pill itself goes to whatever matters most.
     func openTop() {
-        if let top = ordered.first { open(top.id) }
+        if let top = ranked.first { open(top.id) }
+    }
+
+    /// What the keyboard shortcut opens: the chat that has waited longest, else the newest finished one, else nothing.
+    var nextUp: Session? {
+        let waiting = visible.filter { $0.mood == .attention }
+        return waiting.min { ($0.waitingSince ?? $0.updated) < ($1.waitingSince ?? $1.updated) }
+            ?? visible.filter { $0.mood == .done }.max { $0.updated < $1.updated }
     }
 
     // MARK: - Wording
@@ -1208,15 +1423,36 @@ enum RowLayout {
     /// Rows visible before the list scrolls.
     static let visible = 6
 
-    static func listHeight(rows: Int) -> CGFloat {
-        CGFloat(max(1, min(rows, visible))) * (height + spacing)
+    /// The start of a finished chat's answer, under its two lines: two lines folded, up to twelve opened.
+    static let answerLine: CGFloat = 14
+    static let foldedLines = 2, openLines = 12
+
+    static func height(answerLines: Int, open: Bool) -> CGFloat {
+        answerLines == 0 ? height : height + 4 + CGFloat(min(answerLines, open ? openLines : foldedLines)) * answerLine
+    }
+
+    static func listHeight(rows: Int) -> CGFloat { listHeight(Array(repeating: height, count: rows)) }
+
+    /// Rows of these heights, up to six plain rows tall; then the list scrolls.
+    static func listHeight(_ heights: [CGFloat], tallest: CGFloat = 0) -> CGFloat {
+        let all = heights.reduce(0) { $0 + $1 + spacing }
+        // A question is shown whole, up to a point.
+        return min(max(all, height + spacing), max(CGFloat(visible) * (height + spacing), min(tallest + spacing, 460)))
     }
 
     /// Which row is under a point `y` below the top of the list, given how far it has scrolled.
     static func index(atDistanceIntoList y: CGFloat, scrolled: CGFloat, count: Int) -> Int? {
+        index(atDistanceIntoList: y, scrolled: scrolled, heights: Array(repeating: height, count: count))
+    }
+
+    static func index(atDistanceIntoList y: CGFloat, scrolled: CGFloat, heights: [CGFloat]) -> Int? {
         guard y >= 0 else { return nil }
-        let index = Int((y + scrolled) / (height + spacing))
-        return index < count ? index : nil
+        var bottom: CGFloat = 0
+        for (i, h) in heights.enumerated() {
+            bottom += h + spacing
+            if y + scrolled < bottom { return i }
+        }
+        return nil
     }
 }
 

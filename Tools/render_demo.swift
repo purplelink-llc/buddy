@@ -16,16 +16,19 @@ func event(_ json: String, at date: Date = Date()) -> HookEvent {
 
 @MainActor
 func render(_ name: String, height: CGFloat, expanded: Bool, _ events: [HookEvent], autoOn: Bool = false,
-            usage: UsageReading? = nil, week: Bool = false) {
+            usage: UsageReading? = nil, week: Bool = false, hide: Bool = false, open: String? = nil, asleep: Bool = false) {
+    PillView.asleepForImages = asleep
     let defaults = UserDefaults(suiteName: "buddy-demo-\(UUID().uuidString)")!
     defaults.set(autoOn, forKey: "autoTypeContinue")
     if week { defaults.set("week", forKey: "notchWindow") }
     let store = Store(defaults: defaults, sound: { _ in })
     store.apply(events)
     store.usage = usage
+    store.hideDetails = hide
     let screen = NSRect(x: 0, y: 0, width: 760, height: height)
     let ui = UIState(store: store, geometry: NotchGeometry(screenFrame: screen, notchWidth: 186, barHeight: 32))
     ui.hovering = expanded
+    ui.openAnswer = open
 
     let scene = ZStack(alignment: .top) {
         LinearGradient(colors: [Color(red: 0.16, green: 0.12, blue: 0.24), Color(red: 0.05, green: 0.05, blue: 0.09)],
@@ -48,12 +51,27 @@ func render(_ name: String, height: CGFloat, expanded: Bool, _ events: [HookEven
 /// Every mood, large, for checking the character's drawing.
 @MainActor
 func renderCharacterSheet() {
-    let moods: [(Mood, String)] = [(.idle, "idle"), (.working, "working"), (.attention, "needs you"), (.done, "done"), (.paused, "paused")]
-    let sheet = HStack(spacing: 36) {
-        ForEach(moods, id: \.1) { mood, label in
-            VStack(spacing: 14) {
-                Guy(mood: mood, size: 120)
-                Text(label).font(.system(size: 15)).foregroundStyle(.white.opacity(0.7))
+    let poses: [(String, Guy)] = [
+        ("thinking", Guy(mood: .working, size: 110)), ("reading", Guy(mood: .working, work: .reading, size: 110)),
+        ("typing", Guy(mood: .working, work: .typing, size: 110)), ("searching", Guy(mood: .working, work: .searching, size: 110)),
+        ("running", Guy(mood: .working, work: .running, size: 110)), ("helpers", Guy(mood: .working, work: .helpers, size: 110)),
+        ("needs you", Guy(mood: .attention, size: 110)), ("finished", Guy(mood: .done, size: 110)),
+        ("paused", Guy(mood: .paused, size: 110)), ("asleep", Guy(mood: .idle, size: 110, asleep: true)),
+    ]
+    func small(_ i: Int) -> Guy {
+        let g = poses[i].1
+        return Guy(mood: g.mood, work: g.work, size: 21, asleep: poses[i].0 == "asleep")
+    }
+    let sheet = VStack(spacing: 34) {
+        ForEach([0, 5], id: \.self) { start in
+            HStack(spacing: 30) {
+                ForEach(start..<start + 5, id: \.self) { i in
+                    VStack(spacing: 12) {
+                        poses[i].1
+                        Text(poses[i].0).font(.system(size: 15)).foregroundStyle(.white.opacity(0.7))
+                        small(i).frame(width: 32)
+                    }
+                }
             }
         }
     }
@@ -72,14 +90,28 @@ MainActor.assumeIsolated {
     let earlier = now.addingTimeInterval(-192)
 
     // The list: one session needs you, one is working, one just finished.
-    render("list", height: 260, expanded: true, [
+    let answer = "The release notes are ready in **CHANGELOG.md**.\\n\\n- Three new features, each in one line\\n- Two fixes people asked for\\n- A short note about the new minimum version\\n\\nI left the date blank. Tell me when you plan to ship and I'll fill it in."
+    let threeChats = [
         event(#"{"hook_event_name":"UserPromptSubmit","session_id":"a","cwd":"/Users/me/Code/acme","prompt":"fix the flaky login test"}"#, at: earlier),
         event(#"{"hook_event_name":"PermissionRequest","session_id":"a","tool_name":"Bash","tool_input":{"description":"Push the fix to GitHub"}}"#),
         event(#"{"hook_event_name":"UserPromptSubmit","session_id":"b","cwd":"/Users/me/Code/widgets","prompt":"add a dark mode toggle"}"#, at: now.addingTimeInterval(-41)),
+        event(#"{"hook_event_name":"PreToolUse","session_id":"b","tool_name":"TodoWrite","tool_input":{"todos":[{"status":"completed"},{"status":"completed"},{"status":"completed"},{"status":"in_progress"},{"status":"pending"}]}}"#),
+        event(#"{"hook_event_name":"PreToolUse","session_id":"b","agent_id":"h1","tool_name":"Read","tool_input":{}}"#),
         event(#"{"hook_event_name":"PreToolUse","session_id":"b","tool_name":"Edit","tool_input":{"file_path":"/x/SettingsView.swift"}}"#),
         event(#"{"hook_event_name":"UserPromptSubmit","session_id":"c","cwd":"/Users/me/Code/notes","prompt":"write the release notes"}"#, at: earlier),
-        event(#"{"hook_event_name":"Stop","session_id":"c"}"#, at: now.addingTimeInterval(-1)),
-    ])
+        event(#"{"hook_event_name":"Stop","session_id":"c","last_assistant_message":"\(answer)"}"#.replacingOccurrences(of: #"\(answer)"#, with: answer), at: now.addingTimeInterval(-1)),
+    ]
+    render("list", height: 310, expanded: true, threeChats)
+    render("list-answer", height: 450, expanded: true, threeChats, open: "c")
+    render("list-private", height: 270, expanded: true, threeChats, hide: true)
+    render("collapsed-finished", height: 70, expanded: false, [
+        event(#"{"hook_event_name":"UserPromptSubmit","session_id":"c","cwd":"/Users/me/Code/notes","prompt":"go"}"#, at: earlier),
+        event(#"{"hook_event_name":"Stop","session_id":"c"}"#, at: now.addingTimeInterval(-9)),
+        event(#"{"hook_event_name":"UserPromptSubmit","session_id":"b","cwd":"/Users/me/Code/widgets","prompt":"go"}"#),
+    ],
+           usage: UsageReading(session: .init(percent: 64, resetsAt: now.addingTimeInterval(8000)), week: nil, exact: false))
+    render("collapsed-asleep", height: 70, expanded: false, [],
+           usage: UsageReading(session: .init(percent: 64, resetsAt: now.addingTimeInterval(8000)), week: nil, exact: false), asleep: true)
 
     // A usage limit: countdown, paused chats, auto-continue on.
     let reset = now.addingTimeInterval(83 * 60 + 12)
@@ -107,7 +139,7 @@ MainActor.assumeIsolated {
                              week: .init(percent: 74, resetsAt: now.addingTimeInterval(3 * 86400)), exact: true)
     paced.opusWeek = .init(percent: 35, resetsAt: now.addingTimeInterval(3 * 86400))
     let working = [event(#"{"hook_event_name":"UserPromptSubmit","session_id":"w","cwd":"/Users/me/Code/acme","prompt":"go"}"#)]
-    render("list-pace", height: 210, expanded: true, working, usage: paced)
+    render("list-pace", height: 226, expanded: true, working, usage: paced)
     render("collapsed-week", height: 70, expanded: false, working, usage: paced, week: true)
     render("collapsed-week-calm", height: 70, expanded: false, working, usage: UsageReading(
         session: paced.session, week: .init(percent: 31, resetsAt: now.addingTimeInterval(3 * 86400)), exact: true), week: true)

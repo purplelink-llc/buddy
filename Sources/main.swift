@@ -62,6 +62,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, SPUStandardUserDriverD
         }
         ui.openSettings = { [weak self] in self?.showSettings() }
         updater = SPUStandardUpdaterController(startingUpdater: true, updaterDelegate: nil, userDriverDelegate: self)
+        store.microphoneInUse = { Microphone.inUse }
+        Shortcut.shared.onPress = { [weak self] in self?.ui.openNext() }
+        Shortcut.shared.register()
         ui.checkForUpdates = { [weak self] in
             NSApp.activate()
             self?.updater.checkForUpdates(nil)
@@ -106,6 +109,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, SPUStandardUserDriverD
         panel.isMovable = false
         panel.level = NSWindow.Level(rawValue: NSWindow.Level.mainMenu.rawValue + 3)
         panel.collectionBehavior = [.canJoinAllSpaces, .stationary, .fullScreenAuxiliary, .ignoresCycle]
+
+        store.onAnswer = { await Ask.deliver($0, id: $1) }
+        store.onAnswerElsewhere = { id in Task { _ = await Ask.deliver(Data(), id: id) } }  // nothing to say
+        ui.onTakesKeys = { [weak self] on in
+            guard let panel = self?.panel else { return }
+            panel.takesKeys = on
+            if on {
+                panel.makeKeyAndOrderFront(nil)
+            } else if panel.isKeyWindow {
+                panel.orderOut(nil)  // gives the keyboard back to the app you were in
+                panel.orderFrontRegardless()
+            }
+        }
+        NotificationCenter.default.addObserver(forName: NSWindow.didResignKeyNotification, object: panel, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.ui.takesKeys = false }  // you clicked elsewhere
+        }
 
         let host = PillHostingView(rootView: PillView(store: store, ui: ui))
         host.sizingOptions = []  // the window follows the pill, not SwiftUI's ideal size
