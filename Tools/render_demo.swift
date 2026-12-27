@@ -16,7 +16,7 @@ func event(_ json: String, at date: Date = Date()) -> HookEvent {
 
 @MainActor
 func render(_ name: String, height: CGFloat, expanded: Bool, _ events: [HookEvent], autoOn: Bool = false,
-            usage: UsageReading? = nil, week: Bool = false, hide: Bool = false, open: String? = nil, asleep: Bool = false) {
+            usage: UsageReading? = nil, week: Bool = false, hide: Bool = false, open: String? = nil, review: String? = nil, asleep: Bool = false) {
     PillView.asleepForImages = asleep
     let defaults = UserDefaults(suiteName: "buddy-demo-\(UUID().uuidString)")!
     defaults.set(autoOn, forKey: "autoTypeContinue")
@@ -29,6 +29,7 @@ func render(_ name: String, height: CGFloat, expanded: Bool, _ events: [HookEven
     let ui = UIState(store: store, geometry: NotchGeometry(screenFrame: screen, notchWidth: 186, barHeight: 32))
     ui.hovering = expanded
     ui.openAnswer = open
+    ui.reviewing = review
 
     let scene = ZStack(alignment: .top) {
         LinearGradient(colors: [Color(red: 0.16, green: 0.12, blue: 0.24), Color(red: 0.05, green: 0.05, blue: 0.09)],
@@ -126,6 +127,12 @@ MainActor.assumeIsolated {
         limitEvents.append(event(#"{"hook_event_name":"StopFailure","session_id":"\#(id)","error":"rate_limit","last_assistant_message":"You've hit your session limit · resets \#(resetText) (\#(zone))"}"#, at: now.addingTimeInterval(-300)))
     }
     render("limit", height: 230, expanded: true, limitEvents, autoOn: true)
+
+    // A permission request from a terminal chat, opened with "Review…".
+    render("list-review", height: 236, expanded: true, [
+        event(#"{"hook_event_name":"UserPromptSubmit","session_id":"r","cwd":"/Users/me/Code/acme","prompt":"fix the flaky login test"}"#, at: earlier),
+        HookEvent(data: Data(("com.apple.Terminal\t\tttys001\t\tdemo02\t\n" + #"{"hook_event_name":"PermissionRequest","session_id":"r","tool_name":"Bash","tool_input":{"command":"git commit -am \"Wait for the login form\"\ngit push origin main","description":"Push the fix to GitHub"}}"#).utf8), date: now)!,
+    ], review: "demo02")
 
     // Collapsed: working, and counting down to a reset.
     render("collapsed-working", height: 70, expanded: false, [

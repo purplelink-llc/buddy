@@ -26,12 +26,12 @@ func readStdin() -> [UInt8] {
     return data
 }
 
-/// The terminal this Claude session runs in (e.g. "ttys003"), or "" for app-hosted sessions.
-func controllingTTY() -> String {
+/// The terminal a process runs in (e.g. "ttys003"), or "" for app-hosted sessions.
+func controllingTTY(of pid: pid_t) -> String {
     var info = kinfo_proc()
     var size = MemoryLayout<kinfo_proc>.stride
-    var mib: [Int32] = [CTL_KERN, KERN_PROC, KERN_PROC_PID, getpid()]
-    guard sysctl(&mib, 4, &info, &size, nil, 0) == 0 else { return "" }
+    var mib: [Int32] = [CTL_KERN, KERN_PROC, KERN_PROC_PID, pid]
+    guard sysctl(&mib, 4, &info, &size, nil, 0) == 0, size > 0 else { return "" }
     let dev = info.kp_eproc.e_tdev
     guard dev != -1, let name = devname(dev, mode_t(S_IFCHR)) else { return "" }
     let tty = String(cString: name)
@@ -70,6 +70,17 @@ func id(_ name: String, in data: [UInt8]) -> String? {
     return nil
 }
 
+/// The tool call's id, which Claude writes after the output. Inside the output a quote is escaped, so the last match is the real one.
+func toolUseID(in data: [UInt8]) -> String? {
+    let key = Array("\"tool_use_id\":\"".utf8)
+    let first = max(0, data.count - 4096)
+    guard data.count - first > key.count else { return nil }
+    for start in stride(from: data.count - key.count, through: first, by: -1) where data[start..<start + key.count].elementsEqual(key) {
+        return id("tool_use_id", in: Array(data[start...]))
+    }
+    return nil
+}
+
 func writeAll(_ fd: Int32, _ bytes: [UInt8]) -> Bool {
     var offset = 0
     while offset < bytes.count {
@@ -88,15 +99,28 @@ guard stat(inbox, &info) == 0, (info.st_mode & S_IFMT) == S_IFDIR else { exit(0)
 let event = CommandLine.arguments.count > 1 ? CommandLine.arguments[1] : ""
 if event == "PostToolUse", let session = id("session_id", in: payload) {
     let agent = id("agent_id", in: payload).map { ",\"agent_id\":\"\($0)\"" } ?? ""
-    payload = Array("{\"hook_event_name\":\"PostToolUse\",\"session_id\":\"\(session)\"\(agent)}".utf8)
+    let use = toolUseID(in: payload).map { ",\"tool_use_id\":\"\($0)\"" } ?? ""
+    payload = Array("{\"hook_event_name\":\"PostToolUse\",\"session_id\":\"\(session)\"\(agent)\(use)}".utf8)
+}
+
+// Claude Code starts hooks away from the terminal, so ask Claude's own process first.
+let claude = claudeProcess()
+let claudeTTY = pid_t(claude.prefix { $0 != ":" }).map(controllingTTY) ?? ""
+let tty = claudeTTY.isEmpty ? controllingTTY(of: getpid()) : claudeTTY
+
+// "Approve" is a second entry too, for permission requests in terminal chats. Questions have their own, and plans and
+// chats in the Claude app are answered there.
+if event == "Approve" {
+    guard !tty.isEmpty, env("CLAUDE_CODE_HOST_SESSION_ID").isEmpty, let tool = id("tool_name", in: payload),
+          tool != "AskUserQuestion", tool != "ExitPlanMode" else { exit(0) }
 }
 
 var template = Array((inbox + "/tmp.XXXXXX").utf8CString)
 let fd = mkstemp(&template)
 guard fd >= 0 else { exit(0) }
-// "Answer" is a second entry for PermissionRequest, for Claude's questions only: it names the reply it waits for.
-let answerID = event == "Answer" ? String(String(cString: template).suffix(6)) : ""
-let header = ([env("__CFBundleIdentifier"), env("CLAUDE_CODE_HOST_SESSION_ID"), controllingTTY(), claudeProcess()]
+// "Answer" is a second entry for PermissionRequest, for Claude's questions only. It and "Approve" name the reply they wait for.
+let answerID = event == "Answer" || event == "Approve" ? String(String(cString: template).suffix(6)) : ""
+let header = ([env("__CFBundleIdentifier"), env("CLAUDE_CODE_HOST_SESSION_ID"), tty, claude]
     + (answerID.isEmpty ? [] : [answerID, claudeProcess(from: getpid())])).joined(separator: "\t") + "\n"
 let ok = writeAll(fd, Array(header.utf8)) && writeAll(fd, payload)
 close(fd)
@@ -104,7 +128,7 @@ let tmp = String(cString: template)
 if ok { rename(tmp, tmp + ".json") } else { unlink(tmp) }
 guard ok, !answerID.isEmpty else { exit(0) }
 
-// Wait for Buddy's reply and pass it on. The question is on screen in the chat meanwhile. Escape there makes Claude
+// Wait for Buddy's reply and pass it on. The question or prompt is on screen in the chat meanwhile. Escape there makes Claude
 // Code stop this process; an answer there does not, so Buddy then sends an empty reply. It also leaves, saying nothing, when Buddy quits (the folder goes) or Claude does.
 let reply = inbox + "/answer." + answerID
 let folder = open(inbox, O_EVTONLY)

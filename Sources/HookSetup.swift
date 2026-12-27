@@ -31,7 +31,8 @@ struct HookSetup {
         try installHook(from: bundledHook)
         let settings = try readSettings()
         // A repair keeps your choice; a first connection includes answering (Settings turns it off).
-        try write(Self.merged(settings, answers: Self.hasBuddy(settings) ? Self.hasAnswers(settings) : true))
+        // Permission requests are only ever turned on by you.
+        try write(Self.merged(settings, answers: Self.hasBuddy(settings) ? Self.hasAnswers(settings) : true, approvals: Self.hasApprovals(settings)))
     }
 
     /// Whether Claude's questions can be answered from Buddy: one more entry, which waits for your answer.
@@ -40,7 +41,16 @@ struct HookSetup {
     func setAnswers(_ on: Bool) throws {
         let settings = try readSettings()
         guard Self.hasBuddy(settings) else { return }
-        try write(Self.merged(settings, answers: on))
+        try write(Self.merged(settings, answers: on, approvals: Self.hasApprovals(settings)))
+    }
+
+    /// Whether permission requests from terminal chats can be answered from Buddy: another entry that waits.
+    var approvals: Bool { ((try? readSettings()).map(Self.hasApprovals)) ?? false }
+
+    func setApprovals(_ on: Bool) throws {
+        let settings = try readSettings()
+        guard Self.hasBuddy(settings) else { return }
+        try write(Self.merged(settings, answers: Self.hasAnswers(settings), approvals: on))
     }
 
     func disconnect() throws {
@@ -131,6 +141,14 @@ struct HookSetup {
         return groups.contains { isBuddy($0) && $0["matcher"] as? String == "AskUserQuestion" }
     }
 
+    /// Every tool but the two that are not about permission.
+    static let approvalMatcher = "^(?!(AskUserQuestion|ExitPlanMode)$).*"
+
+    static func hasApprovals(_ settings: [String: Any]) -> Bool {
+        let groups = (settings["hooks"] as? [String: Any])?["PermissionRequest"] as? [[String: Any]] ?? []
+        return groups.contains { isBuddy($0) && $0["matcher"] as? String == approvalMatcher }
+    }
+
     static func unmerged(_ settings: [String: Any]) -> [String: Any] {
         var settings = settings
         var hooks = settings["hooks"] as? [String: Any] ?? [:]
@@ -145,16 +163,16 @@ struct HookSetup {
     /// How long a question waits for Buddy, in seconds. The chat can answer it all along, and after.
     static let answerTimeout = 6 * 3600
 
-    static func merged(_ settings: [String: Any], answers: Bool = false) -> [String: Any] {
+    static func merged(_ settings: [String: Any], answers: Bool = false, approvals: Bool = false) -> [String: Any] {
         var settings = unmerged(settings)
         var hooks = settings["hooks"] as? [String: Any] ?? [:]
         for event in events {
             let entry: [String: Any] = ["hooks": [["type": "command", "command": command(for: event), "timeout": 5]]]
             hooks[event] = (hooks[event] as? [Any] ?? []) + [entry]
         }
-        if answers {
-            let entry: [String: Any] = ["matcher": "AskUserQuestion",
-                                        "hooks": [["type": "command", "command": command(for: "Answer"), "timeout": answerTimeout]]]
+        for (on, matcher, name) in [(answers, "AskUserQuestion", "Answer"), (approvals, approvalMatcher, "Approve")] where on {
+            let entry: [String: Any] = ["matcher": matcher,
+                                        "hooks": [["type": "command", "command": command(for: name), "timeout": answerTimeout]]]
             hooks["PermissionRequest"] = (hooks["PermissionRequest"] as? [Any] ?? []) + [entry]
         }
         settings["hooks"] = hooks

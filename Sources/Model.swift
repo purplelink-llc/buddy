@@ -101,6 +101,10 @@ struct Session: Identifiable {
     var process: ClaudeProcess?
     /// The question it waits on, when Buddy can answer it.
     var ask: Ask?
+    /// Permission requests it waits on that Buddy can answer, oldest first.
+    var approvals: [Approval] = []
+    /// The latest tool calls (id: what was called), to tell which one a finished tool was.
+    var calls: [(id: String, key: Int)] = []
     /// Makes no sound and never opens the list by itself.
     var muted = false
 
@@ -114,6 +118,7 @@ struct HookEvent {
     let process: ClaudeProcess?
     /// Set when the hook that wrote this waits for an answer.
     let ask: Ask?
+    let approval: Approval?
     let json: [String: Any]
     let date: Date
 
@@ -128,6 +133,10 @@ struct HookEvent {
         process = ClaudeProcess(field(3))
         ask = json["tool_name"] as? String == "AskUserQuestion"
             ? Ask(id: field(4), hook: ClaudeProcess(field(5)), input: json["tool_input"] as? [String: Any] ?? [:]) : nil
+        approval = json["hook_event_name"] as? String == "PermissionRequest"
+            ? Approval(id: field(4), hook: ClaudeProcess(field(5)), agent: json["agent_id"] as? String ?? "",
+                       tool: json["tool_name"] as? String ?? "", input: json["tool_input"] as? [String: Any] ?? [:],
+                       headline: Store.describe(json["tool_name"] as? String ?? "", json["tool_input"] as? [String: Any] ?? [:]), asked: date) : nil
         self.json = json
         self.date = date
     }
@@ -138,6 +147,7 @@ struct HookEvent {
     var agent: String { json["agent_id"] as? String ?? "" }
     var cwd: String { json["cwd"] as? String ?? "" }
     var tool: String { json["tool_name"] as? String ?? "" }
+    var toolUseID: String { json["tool_use_id"] as? String ?? "" }
     var input: [String: Any] { json["tool_input"] as? [String: Any] ?? [:] }
 }
 
@@ -402,11 +412,18 @@ final class Store: ObservableObject {
             flag(&s, "Has a plan for you to review", e)
         case "PreToolUse":
             if e.agent.isEmpty { s.steps.note(e.tool, e.input) }
+            if !e.toolUseID.isEmpty { s.calls = s.calls.suffix(15) + [(e.toolUseID, Approval.key(e.agent, e.tool, e.input))] }
+            // The call a request is about, or one made beside it, can arrive after the request itself.
+            if s.approvals.contains(where: { $0.agent == e.agent && e.date.timeIntervalSince($0.asked) < 1.5 }) { break }
             // A helper working on does not mean you have answered the chat, or another helper.
             if s.mood == .attention, !e.agent.isEmpty, s.waitingAgent != e.agent { break }
             s.work = e.agent.isEmpty ? Work(tool: e.tool) : .helpers
             s.activity = Self.describe(e.tool, e.input)
             s.mood = .working
+        case "PostToolUse" where !s.approvals.isEmpty && s.calls.contains(where: { $0.id == e.toolUseID }):
+            // One of several calls finished. Only the one that was asked about settles its request.
+            let key = s.calls.first { $0.id == e.toolUseID }?.key
+            if let i = s.approvals.firstIndex(where: { $0.key == key }) { s.approvals.remove(at: i); Self.afterApproval(&s) }
         case "PostToolUse":
             // The tool ran, so whatever was waiting on you has been answered.
             if s.mood == .attention, e.agent.isEmpty || s.waitingAgent == e.agent { s.mood = .working; s.activity = "Thinking"; s.work = .thinking }
@@ -417,6 +434,11 @@ final class Store: ObservableObject {
             flag(&s, "Has a plan for you to review", e)
         case "PermissionRequest":
             flag(&s, "Needs your OK: " + Self.describe(e.tool, e.input), e)
+            if let approval = e.approval {
+                s.approvals.append(approval)
+                if let hook = approval.hook { watchHook?(hook) { [weak self] in self?.hookEnded(e.sessionID, approval.id) } }
+            }
+            if let first = s.approvals.first { s.attentionText = "Needs your OK: " + first.headline }
         case "Notification":
             let kind = e.json["notification_type"] as? String ?? ""
             // idle_prompt repeats "waiting for input" after Stop already said so.
@@ -473,11 +495,12 @@ final class Store: ObservableObject {
         refreshTitle(&s, soon: ["SessionStart", "UserPromptSubmit", "Stop"].contains(e.name))
 
         if s.mood != .paused { s.limitResetsAt = nil }
-        if s.mood != .attention { s.waitingSince = nil; s.ask = nil }
+        if s.mood != .attention { s.waitingSince = nil; s.ask = nil; s.approvals = [] }
 
         number(s.id)
         // Claude leaves the hook waiting when you answer in the chat, so let it go.
         if let old = sessions[s.id]?.ask, !old.sent, old.id != s.ask?.id { onAnswerElsewhere?(old.id) }
+        for old in sessions[s.id]?.approvals ?? [] where !old.sent && !s.approvals.contains(where: { $0.id == old.id }) { onAnswerElsewhere?(old.id) }
         sessions[s.id] = s
         if live, s.mood == .paused, s.pauseReason == .connection, before != .paused {
             onConnectionLost?()  // after saving, so the app sees this chat as stopped
@@ -591,6 +614,64 @@ final class Store: ObservableObject {
     }
 
     func answerBack(_ id: String) { sessions[id]?.ask?.back() }
+
+    /// Nothing works, waits, is paused or has unseen news, and nothing has happened for a while: a restart loses nothing.
+    func restingFor(_ seconds: TimeInterval) -> Bool {
+        !sessions.values.contains { $0.mood >= .working || $0.mood == .paused || ($0.mood == .done && !$0.acknowledged && !$0.hidden) }
+            && now().timeIntervalSince(lastEventAt ?? .distantPast) >= seconds
+    }
+
+    // MARK: - Answering a permission request
+
+    /// Calls back when a waiting hook ends (set by the app delegate).
+    var watchHook: ((ClaudeProcess, @escaping @MainActor () -> Void) -> Void)?
+
+    /// The request to review under a chat. None while details are hidden.
+    func approval(_ s: Session) -> Approval? {
+        guard !hideDetails, s.mood == .attention, let first = s.approvals.first, !first.sent else { return nil }
+        return first
+    }
+
+    /// Answers the request that was on screen, never a newer one.
+    func decide(_ id: String, _ approvalID: String, allow: Bool) {
+        guard let s = sessions[id], let approval = approval(s), approval.id == approvalID, approval.fits || !allow else { return }
+        sessions[id]?.approvals[0].sent = true
+        sessions[id]?.attentionText = "Sending your answer"
+        Task { [weak self] in
+            let taken = await self?.onAnswer?(Approval.reply(allow: allow), approvalID) ?? false
+            guard let self, var s = self.sessions[id], let i = s.approvals.firstIndex(where: { $0.id == approvalID }) else { return }
+            s.approvals.remove(at: i)
+            Self.afterApproval(&s)
+            if !taken, s.approvals.isEmpty {
+                s.mood = .attention
+                s.attentionText = "Buddy's answer didn't arrive. Click to answer in the chat"
+            }
+            self.sessions[id] = s
+        }
+    }
+
+    /// The terminal ends the hook when you answer there. After its time limit the prompt is still open.
+    private func hookEnded(_ id: String, _ approvalID: String) {
+        guard var s = sessions[id], let i = s.approvals.firstIndex(where: { $0.id == approvalID }), !s.approvals[i].sent else { return }
+        let timedOut = now().timeIntervalSince(s.approvals[i].asked) > TimeInterval(HookSetup.answerTimeout - 30)
+        s.approvals.remove(at: i)
+        if !timedOut { Self.afterApproval(&s) }
+        sessions[id] = s
+        if peek == id, s.mood != .attention { endPeek() }
+    }
+
+    /// On to the next request, or back to work.
+    private static func afterApproval(_ s: inout Session) {
+        if let next = s.approvals.first {
+            s.attentionText = "Needs your OK: " + next.headline
+            s.waitingAgent = next.agent
+        } else {
+            s.mood = .working
+            s.work = .thinking
+            s.activity = "Thinking"
+            s.waitingSince = nil
+        }
+    }
 
     // MARK: - Quiet, private and muted
 

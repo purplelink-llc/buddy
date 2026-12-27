@@ -7,7 +7,7 @@ import Sparkle
 import SwiftUI
 
 @MainActor
-final class AppDelegate: NSObject, NSApplicationDelegate, SPUStandardUserDriverDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, SPUStandardUserDriverDelegate, SPUUpdaterDelegate {
     let store = Store()
     lazy var continuer = Continuer(store: store)
     /// Finds chats a usage limit paused before Buddy was listening. Used only on scanQueue.
@@ -19,6 +19,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, SPUStandardUserDriverD
     var online = true
     var retryTask: Task<Void, Never>?
     var settingsWindow: NSWindow?
+    var installTimer: Timer?
     /// Sparkle: checks the feed in Info.plist once a day and installs signed updates.
     var updater: SPUStandardUpdaterController!
     /// Plan usage: estimated from transcripts (on scanQueue), or exact when opted in.
@@ -61,7 +62,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, SPUStandardUserDriverD
             MainActor.assumeIsolated { self?.ui.pollHookHealth() }
         }
         ui.openSettings = { [weak self] in self?.showSettings() }
-        updater = SPUStandardUpdaterController(startingUpdater: true, updaterDelegate: nil, userDriverDelegate: self)
+        updater = SPUStandardUpdaterController(startingUpdater: true, updaterDelegate: self, userDriverDelegate: self)
         store.microphoneInUse = { Microphone.inUse }
         Shortcut.shared.onPress = { [weak self] in self?.ui.openNext() }
         Shortcut.shared.register()
@@ -112,6 +113,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, SPUStandardUserDriverD
 
         store.onAnswer = { await Ask.deliver($0, id: $1) }
         store.onAnswerElsewhere = { id in Task { _ = await Ask.deliver(Data(), id: id) } }  // nothing to say
+        store.watchHook = { process, ended in
+            let source = DispatchSource.makeProcessSource(identifier: process.pid, eventMask: .exit, queue: .main)
+            source.setEventHandler { source.cancel(); MainActor.assumeIsolated { ended() } }
+            source.resume()
+            if !process.isRunning { source.cancel(); Task { @MainActor in ended() } }  // it ended before we looked
+        }
         ui.onTakesKeys = { [weak self] on in
             guard let panel = self?.panel else { return }
             panel.takesKeys = on
@@ -277,6 +284,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, SPUStandardUserDriverD
     /// Buddy has no Dock icon, so Sparkle shows scheduled update reminders gently (it brings
     /// the window forward when Buddy is next used) instead of popping up over other apps.
     nonisolated var supportsGentleScheduledUpdateReminders: Bool { true }
+
+    /// With automatic installs on, Sparkle waits for the app to quit, and a notch app hardly ever does. So Buddy puts
+    /// a downloaded update in place, and starts again, once nothing is going on.
+    nonisolated func updater(_ updater: SPUUpdater, willInstallUpdateOnQuit item: SUAppcastItem,
+                             immediateInstallationBlock install: @escaping () -> Void) -> Bool {
+        MainActor.assumeIsolated {
+            Log.note("update \(item.displayVersionString) is ready, waiting for a quiet moment")
+            installTimer?.invalidate()
+            let timer = Timer(timeInterval: 60, repeats: true) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    guard let self, self.store.restingFor(5 * 60), !self.ui.expanded, self.settingsWindow?.isVisible != true else { return }
+                    Log.note("installing the update")
+                    install()
+                }
+            }
+            timer.tolerance = 20
+            RunLoop.main.add(timer, forMode: .common)
+            installTimer = timer
+        }
+        return true
+    }
 
     func showSettings() {
         if settingsWindow == nil {

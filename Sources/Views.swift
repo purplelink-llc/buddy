@@ -697,15 +697,19 @@ struct PillView: View {
                             Button(store.isLeftOut(s.id) ? "Include in Auto-continue" : "Leave Out of Auto-continue") { store.toggleLeftOut(s.id) }
                         }
                     }
-                    .accessibilityElement(children: store.question(s) == nil ? .ignore : .contain)
+                    // With something to answer the row is a group, so VoiceOver goes on to the choices in it.
+                    .accessibilityElement(children: answerable(s) ? .contain : .ignore)
                     .accessibilityLabel(rowLabel(s))
-                    .accessibilityAddTraits(.isButton)
+                    .accessibilityAddTraits(answerable(s) ? [] : .isButton)
                     .accessibilityAction { store.open(s.id) }
+                    .accessibilityAction(named: "Open Chat") { store.open(s.id) }
                     .accessibilityAction(named: "Clear from List") { store.dismiss(s.id) }
                     .id(s.id)
             }
         }
     }
+
+    private func answerable(_ s: Session) -> Bool { store.question(s) != nil || store.approval(s) != nil }
 
     private func rowLabel(_ s: Session) -> String {
         let t = store.text(for: s)
@@ -730,7 +734,7 @@ struct PillView: View {
                             Image(systemName: "xmark").font(.system(size: 9, weight: .bold)).foregroundStyle(Color.white.opacity(0.8))
                                 .frame(width: 20, height: 14).contentShape(Rectangle())
                         }
-                        .buttonStyle(.plain).help("Clear from the list")
+                        .buttonStyle(.plain).help("Clear from the list").accessibilityLabel("Clear from the list")
                     } else if s.mood >= .working, let started = s.turnStarted {
                         Text(started, style: .timer).font(.system(size: 10).monospacedDigit()).foregroundStyle(Self.quiet)
                     } else {
@@ -756,6 +760,18 @@ struct PillView: View {
                             .buttonStyle(.plain).font(.system(size: 10, weight: .medium)).foregroundStyle(Color.white.opacity(0.8))
                             .fixedSize().help("Turn on “Answer questions from Buddy” in Settings")
                     }
+                    if alert, !ui.approvals, ui.connected, s.approvals.isEmpty, !store.hideDetails, !s.host.tty.isEmpty,
+                       s.host.desktopSessionID.isEmpty, s.attentionText.hasPrefix("Needs your OK") {
+                        Button("Review from here…") { ui.openSettings?() }
+                            .buttonStyle(.plain).font(.system(size: 10, weight: .medium)).foregroundStyle(Color.white.opacity(0.8))
+                            .fixedSize().help("Turn on “Review permission requests from terminal chats” in Settings")
+                    }
+                    if let approval = store.approval(s), ui.reviewing != approval.id {
+                        Button { ui.reviewing = approval.id } label: {
+                            Text("Review…").font(.system(size: 10.5, weight: .semibold)).foregroundStyle(.white).contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain).fixedSize().help("Read the whole request, then allow it once or deny it")
+                    }
                     if ui.answerLines(text.preview) > RowLayout.foldedLines {
                         Button(open ? "Show less" : "Show more") { ui.openAnswer = open ? nil : s.id }
                             .buttonStyle(.plain).font(.system(size: 10, weight: .medium)).foregroundStyle(Color.white.opacity(0.8))
@@ -767,6 +783,13 @@ struct PillView: View {
                     QuestionCard(ask: ask, question: question, ui: ui, send: { store.answer(s.id, $0) }, back: { store.answerBack(s.id) })
                         .id("\(ask.id)-\(ask.answers.count)")
                         .padding(.top, 4)
+                }
+                if let approval = store.approval(s), ui.reviewing == approval.id {
+                    ApprovalCard(approval: approval, folder: (s.cwd as NSString).abbreviatingWithTildeInPath,
+                                 decide: { store.decide(s.id, approval.id, allow: $0) }, openChat: { store.open(s.id) })
+                        .id(approval.id)
+                        .padding(.top, 4)
+                        .onDisappear { if ui.reviewing == approval.id { ui.reviewing = nil } }  // a closed list starts over
                 }
                 if !text.preview.isEmpty {
                     Text(text.preview).font(.system(size: 11)).foregroundStyle(Color.white.opacity(0.85))

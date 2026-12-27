@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.16.0
+
+### Added
+- **Review permission requests from terminal chats.** When a chat in a terminal asks to run something, **Review…** shows the whole command and the folder it runs in, then **Deny** or **Allow once**. Buddy never allows anything for later, and no key presses these buttons. A request longer than 16 lines can be denied here but only allowed in the terminal. Characters that hide or reorder text are written out. This is off until you turn it on under Settings > General. The prompt stays in the terminal too, and the first answer counts.
+
+### Changed
+- When you answer in the terminal, the request leaves the list at once.
+- With automatic installs on, Buddy puts a downloaded update in place by itself once no chat is working or waiting for you. Before, it waited until you quit Buddy, so some copies stayed several versions behind.
+
+### Fixed
+- Clicking a chat opens its exact Terminal or iTerm2 tab again. Recent versions of Claude Code start hooks away from the terminal, so Buddy only brought the app forward.
+- A file read finishing beside a permission request no longer hides that the chat is waiting for you.
+- VoiceOver can move to the choices inside a chat's row.
+
 ## 0.15.0
 
 ### Added

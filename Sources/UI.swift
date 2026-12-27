@@ -92,6 +92,14 @@ final class UIState: ObservableObject {
     @Published private(set) var connected = true
     /// Claude's questions can be answered from the list.
     @Published private(set) var answers = false
+    /// Permission requests from terminal chats can be answered here (Settings > General).
+    @Published private(set) var approvals = false
+    func setApprovals(_ on: Bool) {
+        do { try setup.setApprovals(on) } catch { Log.note("could not change permission requests: \(error)") }
+        refreshConnection()
+    }
+    /// The request opened with "Review…".
+    @Published var reviewing: String?
     func setAnswers(_ on: Bool) {
         do { try setup.setAnswers(on) } catch { Log.note("could not change answering: \(error)") }
         refreshConnection()
@@ -120,6 +128,7 @@ final class UIState: ObservableObject {
     func refreshConnection() {
         connected = setup.isConnected
         answers = setup.answers
+        approvals = setup.approvals
         let health = setup.health
         if health != hookHealth {
             if health.needsRepair { repairDismissed = false }
@@ -196,6 +205,7 @@ final class UIState: ObservableObject {
     @Published var openAnswer: String?
     func rowHeight(_ s: Session) -> CGFloat {
         if let q = store.question(s)?.question { return RowLayout.height + cardHeight(q) + 10 }
+        if let a = store.approval(s), a.id == reviewing { return RowLayout.height + ApprovalCard.height(a) + 6 }
         return RowLayout.height(answerLines: answerLines(store.text(for: s).preview), open: openAnswer == s.id)
     }
 
@@ -212,7 +222,7 @@ final class UIState: ObservableObject {
     private func cardHeight(_ q: Ask.Question) -> CGFloat {
         questionTextHeight(q) + q.options.reduce(0) { $0 + optionHeight($1) + QuestionCard.spacing } + QuestionCard.spacing + QuestionCard.fieldHeight
     }
-    private var questionHeight: CGFloat { store.ordered.filter { store.question($0) != nil }.map(rowHeight).max() ?? 0 }
+    private var questionHeight: CGFloat { store.ordered.filter { store.question($0) != nil || store.approval($0).map { $0.id == reviewing } == true }.map(rowHeight).max() ?? 0 }
 
     /// The keyboard goes to the notch: after the shortcut, or a click into the text field. Never by itself.
     @Published var takesKeys = false {
