@@ -6,7 +6,7 @@ func triageTests() {
     var clock = Date()
     var played: [String] = []
     var running = true
-    let defaults = UserDefaults(suiteName: "buddy-tests-triage-\(UUID().uuidString)")!
+    let defaults = UserDefaults(suiteName: scratchSuite("buddy-tests-triage-\(UUID().uuidString)"))!
     func make() -> Store { Store(defaults: defaults, sound: { played.append($0) }, now: { clock }, processRuns: { _ in running }) }
     func send(_ store: Store, _ json: String, process: String = "") {
         store.apply([event(json, host: "com.apple.Terminal\t\tttys004\t\(process)", at: clock)])

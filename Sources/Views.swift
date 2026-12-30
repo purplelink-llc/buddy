@@ -357,6 +357,7 @@ struct PillView: View {
                         : (exact ? "Session: \(Int(w.percent.rounded()))% used." : "Estimated session usage, about \(Int(w.percent.rounded()))%.")
         if let pace, let reset = w.resetsAt { text += " " + pace.sentence(resetsAt: reset, weekly: week) }
         if week, let budget = UsagePace.dailyBudget(percent: w.percent, resetsAt: w.resetsAt, now: Date()) { text += " " + budget }
+        if let read = store.usage?.asOf { text += " Rate limited, showing " + StatusSummary.keptAge(read, now: Date()) + "." }
         if store.exactUsageOn { text += " Option-click to switch between the session and the week." }
         if !week, store.notchWindow == .week { text += " Weekly usage unavailable, showing the session." }
         return text
@@ -456,19 +457,27 @@ struct PillView: View {
     /// First run, or the hook broke later: Buddy sees nothing until Claude Code reports to it.
     private var setupBanner: some View {
         let words = Self.setupWords(ui.hookHealth)
-        return HStack(spacing: 9) {
-            Image(systemName: "link").foregroundStyle(.orange).font(.system(size: 13, weight: .semibold))
-            VStack(alignment: .leading, spacing: 2) {
-                Text(words.title).font(.system(size: 12, weight: .semibold))
-                Text(ui.setupError ?? words.detail)
-                    .font(.system(size: 11)).foregroundStyle(ui.setupError == nil ? .secondary : Color.orange).lineLimit(1)
+        return VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 9) {
+                Image(systemName: "link").foregroundStyle(.orange).font(.system(size: 13, weight: .semibold))
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(words.title).font(.system(size: 12, weight: .semibold))
+                    Text(ui.bannerFailure == nil ? words.detail : "The last try failed.")
+                        .font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(1)
+                }
+                Spacer(minLength: 4)
+                Button("Not now") { ui.deferSetup() }.buttonStyle(.bordered).controlSize(.small)
+                Button(words.button) { ui.connect() }.buttonStyle(.borderedProminent).tint(.orange).controlSize(.small)
             }
-            Spacer(minLength: 4)
-            Button("Not now") { ui.deferSetup() }.buttonStyle(.bordered).controlSize(.small)
-            Button(words.button) { ui.connect() }.buttonStyle(.borderedProminent).tint(.orange).controlSize(.small)
+            .frame(height: UIState.bannerHeight - 6)
+            if let message = ui.bannerFailure {
+                Text(message)
+                    .font(.system(size: 11)).foregroundStyle(Color.orange)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(height: ui.setupNoteHeight, alignment: .top)
+            }
         }
         .padding(.horizontal, 10)
-        .frame(height: UIState.bannerHeight - 6)
         .background(RoundedRectangle(cornerRadius: 10).fill(Color.orange.opacity(0.14)))
         .padding(.horizontal, 8)
         .padding(.bottom, 6)
@@ -535,6 +544,14 @@ struct PillView: View {
                               caption: UsagePace.dailyBudget(percent: u.week?.percent ?? 0, resetsAt: reset, now: Date(), short: true),
                               help: UsagePace.dailyBudget(percent: u.week?.percent ?? 0, resetsAt: reset, now: Date()))
                         .frame(height: UIState.stripHeight)
+                }
+                if let read = u.asOf {
+                    TimelineView(.periodic(from: .now, by: 30)) { context in
+                        Text("Rate limited, showing " + StatusSummary.keptAge(read, now: context.date))
+                            .font(.system(size: 10)).foregroundStyle(Self.quiet)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .frame(height: UIState.usageRowHeight)
                 }
                 if let line = UIState.accountLine(store) { accountRow(line) }
             }

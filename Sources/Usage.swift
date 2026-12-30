@@ -18,6 +18,8 @@ struct UsageReading: Equatable {
     var note: String?
     /// True when signing in to Claude Code again would fix it (Settings then offers Sign In).
     var needsSignIn = false
+    /// When the numbers were read; set only on exact numbers kept on screen through a rate limit.
+    var asOf: Date? = nil
 }
 
 /// Which window the notch pill shows (docs/designs/weekly-usage-pace.md).
@@ -332,11 +334,15 @@ enum ExactUsage {
 
     enum Failure: Error, Equatable {
         case noSignIn, keychainDenied, expired, refused(Int), unreadable, offline
+        /// A 429. The wait is the Retry-After the service sent, if it sent a usable one.
+        case rateLimited(retryAfter: TimeInterval?)
         var message: String {
             switch self {
             case .noSignIn: return "No Claude Code sign-in found. Run claude in Terminal and sign in."
             case .keychainDenied: return "Buddy couldn't read Claude Code's sign-in from the keychain."
             case .expired: return "Claude Code's sign-in has expired. Run claude in Terminal once to refresh it."
+            case .rateLimited: return "Anthropic is limiting usage requests right now. Buddy will try again by itself."
+            case .refused(let code) where code >= 500: return "Anthropic's usage service had an error (\(code)). Buddy will try again by itself."
             case .refused(let code): return "Anthropic refused the request (\(code)). Run claude in Terminal once to refresh the sign-in."
             case .unreadable: return "Anthropic's answer was not in the expected shape."
             case .offline: return "Could not reach Anthropic."
@@ -344,8 +350,9 @@ enum ExactUsage {
         }
         var signInHelps: Bool {
             switch self {
-            case .noSignIn, .expired, .refused: return true
-            case .keychainDenied, .unreadable, .offline: return false
+            case .noSignIn, .expired: return true
+            case .refused(let code): return code < 500
+            case .keychainDenied, .unreadable, .offline, .rateLimited: return false
             }
         }
     }
@@ -395,10 +402,38 @@ enum ExactUsage {
         request.setValue("oauth-2025-04-20", forHTTPHeaderField: "anthropic-beta")
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         guard let (data, response) = try? await URLSession.shared.data(for: request) else { return .failure(.offline) }
-        let code = (response as? HTTPURLResponse)?.statusCode ?? 0
-        guard code == 200 else { return .failure(.refused(code)) }
-        guard let reading = parse(data) else { return .failure(.unreadable) }
+        let http = response as? HTTPURLResponse
+        return answer(status: http?.statusCode ?? 0, headers: http?.allHeaderFields ?? [:], body: data, now: Date())
+    }
+
+    /// What the service's answer means.
+    static func answer(status: Int, headers: [AnyHashable: Any], body: Data, now: Date) -> Result<UsageReading, Failure> {
+        if status == 429 {
+            let header = headers.first { ($0.key as? String)?.caseInsensitiveCompare("Retry-After") == .orderedSame }
+            return .failure(.rateLimited(retryAfter: retryAfter(header?.value as? String, now: now)))
+        }
+        guard status == 200 else { return .failure(.refused(status)) }
+        guard let reading = parse(body) else { return .failure(.unreadable) }
         return .success(reading)
+    }
+
+    /// Retry-After as seconds from now: whole seconds or an HTTP date, held between a minute and an hour. Nil for
+    /// anything else, including zero and times in the past.
+    static func retryAfter(_ value: String?, now: Date) -> TimeInterval? {
+        guard let text = value?.trimmingCharacters(in: .whitespaces), !text.isEmpty else { return nil }
+        let seconds: TimeInterval
+        if text.allSatisfy({ $0.isASCII && $0.isNumber }) {
+            seconds = TimeInterval(text) ?? 0
+        } else {
+            let f = DateFormatter()
+            f.locale = Locale(identifier: "en_US_POSIX")
+            f.timeZone = TimeZone(identifier: "GMT")
+            f.dateFormat = "EEE, dd MMM yyyy HH:mm:ss zzz"
+            guard let date = f.date(from: text) else { return nil }
+            seconds = date.timeIntervalSince(now)
+        }
+        guard seconds > 0 else { return nil }
+        return min(max(seconds, 60), ExactUsageGate.longestRetryAfter)
     }
 
     /// `{"five_hour": {"utilization": 23, "resets_at": "..."}, "seven_day": {...}, ...}`
@@ -442,6 +477,109 @@ enum ExactUsage {
               let value = oauth["accessToken"] as? String, !value.isEmpty else { return .failure(.noSignIn) }
         let expiresMs = (oauth["expiresAt"] as? NSNumber)?.doubleValue ?? .infinity
         return .success((value, Date().timeIntervalSince1970 * 1000 >= expiresMs))
+    }
+}
+
+/// What exact usage remembers between refreshes: whether a request may go out, how long to wait after a 429, the
+/// last numbers read (shown with their time through a rate limit, never fed to habits or warnings), and what has
+/// been logged. Forgotten when exact usage is turned off or the account changes.
+struct ExactUsageGate {
+    /// Longer than the 3-minute refresh, so even a single 429 skips a tick; doubles for each 429 in a row.
+    static let firstWait: TimeInterval = 5 * 60
+    static let longestBackoff: TimeInterval = 30 * 60
+    static let longestRetryAfter: TimeInterval = 60 * 60
+    /// 429s often alternate with successes, so a run of them is over (and worth logging again) only after this
+    /// long without one.
+    static let quietAfterLimit: TimeInterval = 60 * 60
+
+    private(set) var waitUntil: Date?
+    private var limitsInARow = 0
+    private var lastLimit: Date?
+    private var lastProblem: String?
+    private var kept: UsageReading?
+    private var account: AccountTag?
+    /// Goes up on every reset, so an answer to a request made before it is dropped.
+    private var ticket = 0
+    private var asking = false
+
+    /// Starts over when either account is known to have changed. An account that cannot be read just now (its file
+    /// being rewritten) is not a change.
+    mutating func follow(account now: AccountTag?) {
+        let merged = AccountTag(app: now?.app ?? account?.app, code: now?.code ?? account?.code)
+        let changed = (account?.app != nil && account?.app != merged.app)
+            || (account?.code != nil && account?.code != merged.code)
+        if changed { reset() }
+        account = merged
+    }
+
+    mutating func reset() {
+        let next = ticket + 1
+        self = ExactUsageGate()
+        ticket = next
+    }
+
+    func isWaiting(now: Date) -> Bool { waitUntil.map { now < $0 } ?? false }
+
+    /// A ticket for one request, or nil while waiting out a 429 or while a request is already out.
+    mutating func begin(now: Date) -> Int? {
+        guard !asking, !isWaiting(now: now) else { return nil }
+        asking = true
+        return ticket
+    }
+
+    /// Takes a request's answer: what to show, and a line to log if it is news. Nil when a reset since the
+    /// request went out makes the answer someone else's.
+    mutating func finish(_ request: Int, _ result: Result<UsageReading, ExactUsage.Failure>, local: UsageReading,
+                         now: Date) -> (reading: UsageReading, log: String?)? {
+        guard request == ticket else { return nil }
+        asking = false
+        switch result {
+        case .success(let reading):
+            limitsInARow = 0
+            waitUntil = nil
+            lastProblem = nil
+            kept = reading
+            kept?.asOf = now
+            return (reading, nil)
+        case .failure(let failure):
+            var log: String?
+            if case .rateLimited(let retryAfter) = failure {
+                limitsInARow = min(limitsInARow + 1, 10)
+                let backoff = min(Self.firstWait * TimeInterval(1 << (limitsInARow - 1)), Self.longestBackoff)
+                waitUntil = now.addingTimeInterval(max(backoff, retryAfter ?? 0))
+                if lastLimit.map({ now.timeIntervalSince($0) >= Self.quietAfterLimit }) ?? true { log = failure.message }
+                lastLimit = now
+                return (shownWhileLimited(local: local, now: now), log)
+            }
+            if failure != .offline { limitsInARow = 0 }
+            if failure.signInHelps || failure == .keychainDenied { kept = nil }
+            if failure.message != lastProblem { log = failure.message }
+            lastProblem = failure.message
+            var fallback = local
+            fallback.note = failure.message
+            fallback.needsSignIn = failure.signInHelps
+            return (fallback, log)
+        }
+    }
+
+    /// Through a rate limit: the last exact numbers whose windows have not reset, else the local estimate.
+    func shownWhileLimited(local: UsageReading, now: Date) -> UsageReading {
+        let note = ExactUsage.Failure.rateLimited(retryAfter: nil).message
+        if var reading = kept, let read = reading.asOf {
+            func valid(_ w: UsageReading.Window?, _ length: TimeInterval) -> UsageReading.Window? {
+                w.flatMap { ($0.resetsAt ?? read.addingTimeInterval(length)) > now ? $0 : nil }
+            }
+            reading.session = valid(reading.session, UsageReading.sessionLength)
+            reading.week = valid(reading.week, UsageReading.weekLength)
+            reading.opusWeek = valid(reading.opusWeek, UsageReading.weekLength)
+            if reading.session != nil || reading.week != nil {
+                reading.note = note
+                return reading
+            }
+        }
+        var fallback = local
+        fallback.note = note
+        return fallback
     }
 }
 

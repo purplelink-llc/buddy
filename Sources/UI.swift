@@ -82,32 +82,30 @@ final class UIState: ObservableObject {
 
     // MARK: Connecting to Claude Code
 
-    let setup = HookSetup()
+    @Published private var hook = HookConnection()
+    var setup: HookSetup { hook.setup }
     /// Opens the Settings window (set by the app delegate).
     var openSettings: (() -> Void)?
     /// Sparkle, set by the app delegate (kept out of this file so tests build without it).
     var checkForUpdates: (() -> Void)?
     var setAutomaticUpdates: ((Bool) -> Void)?
     @Published var automaticUpdates = true
-    @Published private(set) var connected = true
+    var connected: Bool { hook.connected }
     /// Claude's questions can be answered from the list.
-    @Published private(set) var answers = false
+    var answers: Bool { hook.answers }
     /// Permission requests from terminal chats can be answered here (Settings > General).
-    @Published private(set) var approvals = false
-    func setApprovals(_ on: Bool) {
-        do { try setup.setApprovals(on) } catch { Log.note("could not change permission requests: \(error)") }
-        refreshConnection()
-    }
+    var approvals: Bool { hook.approvals }
+    func setApprovals(_ on: Bool) { change { $0.setApprovals(on) } }
     /// The request opened with "Review…".
     @Published var reviewing: String?
-    func setAnswers(_ on: Bool) {
-        do { try setup.setAnswers(on) } catch { Log.note("could not change answering: \(error)") }
-        refreshConnection()
-    }
-    @Published private(set) var hookHealth: HookSetup.Health = .healthy
-    private var healthSignature = ""
+    func setAnswers(_ on: Bool) { change { $0.setAnswers(on) } }
+    var hookHealth: HookSetup.Health { hook.health }
     private var repairDismissed = false
-    @Published private(set) var setupError: String?
+    /// Why the last connect, disconnect or switch failed, shown beside its control.
+    var setupFailure: HookConnection.Failure? { hook.failure }
+    /// The same, when it belongs to the banner's button.
+    var bannerFailure: String? { hook.failure.flatMap { $0.control == .connect ? $0.message : nil } }
+    private var failureWatch: Task<Void, Never>?
     /// "Not now" on the first-run banner.
     private var setupDeferred: Bool {
         get { UserDefaults.standard.bool(forKey: "setupDeferred") }
@@ -125,16 +123,27 @@ final class UIState: ObservableObject {
         }
     }
 
-    func refreshConnection() {
-        connected = setup.isConnected
-        answers = setup.answers
-        approvals = setup.approvals
-        let health = setup.health
-        if health != hookHealth {
-            if health.needsRepair { repairDismissed = false }
-            hookHealth = health
+    func refreshConnection() { change { $0.refresh() } }
+
+    /// Every change to the connection goes through here.
+    private func change(_ body: (inout HookConnection) -> Void) {
+        var next = hook
+        body(&next)
+        if next.health != hook.health, next.health.needsRepair { repairDismissed = false }
+        hook = next
+        watchFailure()
+    }
+
+    /// While a failure is on screen, looks every 2 s so it goes soon after the file is fixed.
+    private func watchFailure() {
+        guard hook.failure != nil, failureWatch == nil else { return }
+        failureWatch = Task { [weak self] in
+            while self?.hook.failure != nil {
+                try? await Task.sleep(for: .seconds(2))
+                self?.pollHookHealth()
+            }
+            self?.failureWatch = nil
         }
-        healthSignature = setup.changeSignature
     }
 
     /// Launch check: after an app update, quietly reinstalls a stale hook (no banner); otherwise
@@ -143,34 +152,20 @@ final class UIState: ObservableObject {
         let key = "lastSeenAppVersion"
         let action = HookSetup.launchAction(lastSeenVersion: defaults.string(forKey: key),
                                             currentVersion: currentVersion, health: setup.health)
-        if action == .silentRefresh, let bundled = setup.bundledHook {
-            do { try setup.installHook(from: bundled) } catch { Log.note("could not update the hook: \(error)") }
-        }
+        if action == .silentRefresh { change { $0.updateHook() } }
         defaults.set(currentVersion, forKey: key)
         refreshConnection()
     }
 
     /// Runs about once a minute: does the real check only when one of the files changed.
     func pollHookHealth() {
-        guard setup.changeSignature != healthSignature else { return }
+        guard setup.changeSignature != hook.signature else { return }
         refreshConnection()
     }
 
-    func connect() {
-        do {
-            try setup.connect()
-            setupError = nil
-        } catch {
-            setupError = "Could not connect: \(error.localizedDescription)"
-            Log.note("connect failed: \(error)")
-        }
-        refreshConnection()
-    }
+    func connect() { change { $0.connect() } }
 
-    func disconnect() {
-        do { try setup.disconnect() } catch { Log.note("disconnect failed: \(error)") }
-        refreshConnection()
-    }
+    func disconnect() { change { $0.disconnect() } }
 
     func deferSetup() {
         if hookHealth.needsRepair { repairDismissed = true } else { setupDeferred = true }
@@ -281,7 +276,8 @@ final class UIState: ObservableObject {
         // The week strip's room is kept whenever exact usage has a week, so the panel does not jump when data arrives.
         let strip = u.exact && u.week?.resetsAt != nil ? Self.stripHeight : 0
         let account = Self.accountLine(store) == nil ? 0 : 1
-        return rows == 0 ? 0 : CGFloat(rows + account) * Self.usageRowHeight + 2 * Self.usagePadding + strip
+        let age = u.asOf == nil ? 0 : 1
+        return rows == 0 ? 0 : CGFloat(rows + account + age) * Self.usageRowHeight + 2 * Self.usagePadding + strip
     }
 
     /// The line under the usage rows: which account the Claude app is on, and when the limit usually hits. Warns
@@ -309,8 +305,13 @@ final class UIState: ObservableObject {
     static let noticeHeight: CGFloat = 34
     /// The hint and the Settings button under the list.
     static let footerHeight: CGFloat = 26
+    /// The extra height the setup banner takes for why its button failed, wrapped across the banner.
+    var setupNoteHeight: CGFloat {
+        guard let message = bannerFailure else { return 0 }
+        return CGFloat(lines(message, width: max(collapsedWidth, 420) - 16 - 20 - 4, size: 11)) * 14 + 6
+    }
     var bannerSpace: CGFloat {
-        (store.pausedSessions.isEmpty ? 0 : Self.bannerHeight) + (showSetup ? Self.bannerHeight : 0)
+        (store.pausedSessions.isEmpty ? 0 : Self.bannerHeight) + (showSetup ? Self.bannerHeight + setupNoteHeight : 0)
             + (accessibilityNotice == nil ? 0 : Self.bannerHeight)
             + (store.jumpNotice == nil ? 0 : Self.noticeHeight)
     }

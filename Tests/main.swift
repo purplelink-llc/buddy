@@ -4,6 +4,26 @@ import Foundation
 // Nothing here opens windows, plays sounds, switches apps or posts keys: sounds, the clock and
 // the Mac (ContinueSystem) are injected, and Jump is only asked for its target, never performed.
 
+/// The name for a test's own `UserDefaults` suite, as a path in the temporary folder.
+///
+/// A plain name makes cfprefsd write `~/Library/Preferences/<name>.plist`. Removing the domain only empties that file, and
+/// deleting it does not last, because cfprefsd writes it again a few seconds later. A suite named by an absolute path keeps
+/// its file at that path, so nothing reaches the real folder, even when a test fails or crashes.
+func scratchSuite(_ name: String) -> String {
+    let folder = FileManager.default.temporaryDirectory.appendingPathComponent("scratch-defaults", isDirectory: true)
+    try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+    return folder.appendingPathComponent(name).path
+}
+
+/// Waits for a hook and fails the suite unless it exited 0. A hook ended by a signal crashed, except for `sent`, the one
+/// signal a test sends itself.
+func expectHookExit(_ p: Process, _ what: String, sent: Int32? = nil, line: Int = #line) {
+    if p.isRunning { p.waitUntilExit() }  // it costs about 60 ms even for a process that has already ended
+    let signalled = p.terminationReason == .uncaughtSignal
+    expect(signalled ? p.terminationStatus == sent : p.terminationStatus == 0,
+           "\(what): the hook \(signalled ? "was ended by signal" : "exited with") \(p.terminationStatus)", line: line)
+}
+
 var failures = 0
 var checks = 0
 func expect(_ ok: @autoclosure () -> Bool, _ what: String, line: Int = #line) {
@@ -45,7 +65,7 @@ MainActor.assumeIsolated {
     // MARK: a turn: working → needs you → answered → finished → seen
     var clock = Date()
     var played: [String] = []
-    let defaults = UserDefaults(suiteName: "buddy-tests-\(UUID().uuidString)")!
+    let defaults = UserDefaults(suiteName: scratchSuite("buddy-tests-\(UUID().uuidString)"))!
     let store = Store(defaults: defaults, sound: { played.append($0) }, now: { clock })
 
     store.apply([event(#"{"hook_event_name":"UserPromptSubmit","session_id":"A","cwd":"/p/Acme","prompt":"fix login","transcript_path":"/t.jsonl"}"#, at: clock)])
@@ -354,15 +374,15 @@ MainActor.assumeIsolated {
     // MARK: connecting to Claude Code from the app
     let guardHook: [String: Any] = ["matcher": "Bash", "hooks": [["type": "command", "command": "python3 guard.py"]]]
     let existing: [String: Any] = ["model": "x", "hooks": ["PreToolUse": [guardHook]]]
-    let merged1 = HookSetup.merged(existing)
+    let merged1 = try! HookSetup.merged(existing)
     let pre = (merged1["hooks"] as? [String: Any])?["PreToolUse"] as? [Any] ?? []
     expect(pre.count == 2 && !HookSetup.isBuddy(pre[0]) && HookSetup.isBuddy(pre[1]), "keeps the user's hook, adds Buddy's after it")
     expect(HookSetup.hasBuddy(merged1) && (merged1["model"] as? String) == "x", "other settings untouched")
-    let merged2 = HookSetup.merged(merged1)
+    let merged2 = try! HookSetup.merged(merged1)
     expect(NSDictionary(dictionary: merged1).isEqual(to: merged2), "connecting twice changes nothing")
     let back = HookSetup.unmerged(merged2)
     expect(NSDictionary(dictionary: back).isEqual(to: existing), "disconnect restores the original exactly")
-    expect(HookSetup.unmerged(HookSetup.merged([:])).isEmpty, "no settings before, none after")
+    expect(HookSetup.unmerged(try! HookSetup.merged([:])).isEmpty, "no settings before, none after")
 
     let claudeDir = scratch.appendingPathComponent("claude-home/.claude", isDirectory: true)
     let fakeHook = scratch.appendingPathComponent("fake-hook")
@@ -380,6 +400,443 @@ MainActor.assumeIsolated {
     expect(backupsAfter.count == 1, "a second connect writes nothing new")
     try! setup.disconnect()
     expect(!setup.isConnected && !FileManager.default.fileExists(atPath: setup.hookURL.path), "disconnect removes entries and the hook")
+
+    // MARK: only Buddy's own hook is ever removed or replaced
+    func userHook(_ name: String) -> [String: Any] { ["type": "command", "command": "python3 \(name).py"] }
+    func buddyHook(_ name: String) -> [String: Any] { ["type": "command", "command": HookSetup.command(for: name), "timeout": 5] }
+    func same(_ a: [String: Any]?, _ b: [String: Any]) -> Bool { a.map { NSDictionary(dictionary: $0).isEqual(to: b) } ?? false }
+    func groupsIn(_ settings: [String: Any], _ event: String) -> [Any] { (settings["hooks"] as? [String: Any])?[event] as? [Any] ?? [] }
+    func has(_ settings: [String: Any], _ event: String, _ group: [String: Any]) -> Bool {
+        groupsIn(settings, event).contains { same($0 as? [String: Any], group) }
+    }
+    /// How many times Buddy's entry for `name` is in the settings, however it is grouped.
+    func entries(_ settings: [String: Any], _ name: String) -> Int {
+        (settings["hooks"] as? [String: Any] ?? [:]).values.flatMap { $0 as? [Any] ?? [] }
+            .flatMap { ($0 as? [String: Any])?["hooks"] as? [Any] ?? [] }
+            .filter { ($0 as? [String: Any])?["command"] as? String == HookSetup.command(for: name) }.count
+    }
+    /// A scratch ~/.claude holding this settings.json.
+    func home(_ text: Data) -> HookSetup {
+        let dir = scratch.appendingPathComponent("own-\(UUID().uuidString)/.claude", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        try? text.write(to: dir.appendingPathComponent("settings.json"))
+        return HookSetup(claudeDir: dir, bundledHook: fakeHook)
+    }
+    func home(_ settings: [String: Any]) -> HookSetup { home((try? JSONSerialization.data(withJSONObject: settings)) ?? Data()) }
+    func bytes(_ s: HookSetup) -> Data { (try? Data(contentsOf: s.settingsURL)) ?? Data() }
+    func saved(_ s: HookSetup) -> [String: Any] { ((try? JSONSerialization.jsonObject(with: bytes(s))) as? [String: Any]) ?? [:] }
+    func backupCount(_ s: HookSetup) -> Int {
+        ((try? FileManager.default.contentsOfDirectory(atPath: s.claudeDir.path)) ?? []).filter { $0.hasPrefix("settings.json.bak-buddy-") }.count
+    }
+
+    // A group you share with Buddy, your hooks before and after its own.
+    let slots = [("PreToolUse", "Bash", "PreToolUse"), ("PermissionRequest", "AskUserQuestion", "Answer"),
+                 ("PermissionRequest", HookSetup.approvalMatcher, "Approve")]
+    var shared: [String: [[String: Any]]] = [:], yours: [String: [[String: Any]]] = [:]
+    for (event, matcher, name) in slots {
+        shared[event, default: []].append(["matcher": matcher, "note": "mine", "hooks": [userHook("before"), buddyHook(name), userHook("after")]])
+        yours[event, default: []].append(["matcher": matcher, "note": "mine", "hooks": [userHook("before"), userHook("after")]])
+    }
+    let sharedSettings: [String: Any] = ["model": "x", "hooks": shared]
+    let yoursSettings: [String: Any] = ["model": "x", "hooks": yours]
+    func yoursKept(_ settings: [String: Any]) -> Bool {
+        yours.allSatisfy { event, groups in groups.allSatisfy { has(settings, event, $0) } }
+    }
+    expect(same(HookSetup.unmerged(sharedSettings), yoursSettings), "shared group: removing takes only Buddy's hook")
+    let operations: [(String, (HookSetup) throws -> Void, Int, Int)] = [
+        ("repair", { try $0.connect() }, 1, 1),
+        ("answers on", { try $0.setAnswers(true) }, 1, 1),
+        ("answers off", { try $0.setAnswers(false) }, 0, 1),
+        ("approvals on", { try $0.setApprovals(true) }, 1, 1),
+        ("approvals off", { try $0.setApprovals(false) }, 1, 0),
+    ]
+    for (what, run, answerCount, approveCount) in operations {
+        let s = home(sharedSettings)
+        do { try run(s) } catch { expect(false, "shared group, \(what): threw \(error)") }
+        let after = saved(s)
+        expect(yoursKept(after), "shared group, \(what): your hooks, matcher and keys stay")
+        expect(entries(after, "PreToolUse") == 1 && entries(after, "Answer") == answerCount && entries(after, "Approve") == approveCount,
+               "shared group, \(what): one entry each, choices kept")
+        let once = bytes(s), count = backupCount(s)
+        try? s.connect()
+        expect(bytes(s) == once && backupCount(s) == count, "shared group, \(what): connecting again writes nothing")
+    }
+    let first = home(yoursSettings)
+    try? first.connect()
+    expect(yoursKept(saved(first)) && entries(saved(first), "PreToolUse") == 1 && entries(saved(first), "Answer") == 1
+           && entries(saved(first), "Approve") == 0, "first connection: your groups stay, Buddy's entries are added once")
+    let sharedGone = home(sharedSettings)
+    try? sharedGone.disconnect()
+    expect(same(saved(sharedGone), yoursSettings), "shared group, disconnect: only Buddy's hook goes")
+
+    // One element that is not an object hides nothing and is not lost.
+    let answerGroup: [String: Any] = ["matcher": "AskUserQuestion", "hooks": ["odd", buddyHook("Answer")]]
+    let approveGroup: [String: Any] = ["matcher": HookSetup.approvalMatcher, "hooks": [buddyHook("Approve")]]
+    let oddSettings: [String: Any] = ["hooks": ["PermissionRequest": ["junk", answerGroup, approveGroup] as [Any],
+                                                "Stop": [["hooks": [7, buddyHook("Stop")] as [Any]]]]]
+    expect(HookSetup.hasBuddy(oddSettings) && HookSetup.hasAnswers(oddSettings) && HookSetup.hasApprovals(oddSettings),
+           "odd element: Buddy's entries and both choices are still seen")
+    let oddLeft: [String: Any] = ["hooks": ["PermissionRequest": ["junk", ["matcher": "AskUserQuestion", "hooks": ["odd"]] as [String: Any]] as [Any],
+                                            "Stop": [["hooks": [7]]]]]
+    expect(same(HookSetup.unmerged(oddSettings), oddLeft), "odd element: stays when Buddy's hook goes")
+    let odd = home(oddSettings)
+    try? odd.connect()
+    expect(entries(saved(odd), "Answer") == 1 && entries(saved(odd), "Approve") == 1 && entries(saved(odd), "Stop") == 1,
+           "odd element: a repair keeps both choices and adds no duplicate")
+    expect(groupsIn(saved(odd), "PermissionRequest").first as? String == "junk", "odd element: a repair keeps it")
+
+    // Values Buddy cannot parse: removing leaves them, connecting refuses before writing anything.
+    let unparsed: [(String, [String: Any])] = [
+        ("event is text", ["hooks": ["Stop": "later"]]),
+        ("event is an object", ["hooks": ["PermissionRequest": ["matcher": "x"]]]),
+        ("event is null", ["hooks": ["Stop": NSNull()]]),
+        ("hooks is a list", ["hooks": ["a", "b"]]),
+        ("hooks is text", ["hooks": "off"]),
+    ]
+    for (what, settings) in unparsed {
+        expect(same(HookSetup.unmerged(settings), settings), "\(what): removing leaves it alone")
+        expect((try? HookSetup.merged(settings)) == nil, "\(what): there is nothing safe to merge")
+        let s = home(settings), before = bytes(s)
+        var refused = false
+        do { try s.connect() } catch HookSetup.SetupError.unreadableSettings { refused = true } catch {}
+        expect(refused && bytes(s) == before && backupCount(s) == 0 && !FileManager.default.fileExists(atPath: s.hookURL.path),
+               "\(what): connect refuses and writes nothing, the hook included")
+    }
+    // A toggle that would have to add to such a value refuses too.
+    let stuck = home(["hooks": ["Stop": "later", "PreToolUse": [["hooks": [buddyHook("PreToolUse")]]]] as [String: Any]])
+    let stuckBefore = bytes(stuck)
+    var stuckRefused = false
+    do { try stuck.setAnswers(true) } catch { stuckRefused = true }
+    expect(stuckRefused && bytes(stuck) == stuckBefore, "toggle with an unreadable event: refuses, writes nothing")
+    try? stuck.disconnect()
+    expect(same(saved(stuck), ["hooks": ["Stop": "later"]]), "disconnect removes what it can and leaves the rest")
+    // Under an event Buddy does not use, anything may stay while Buddy comes and goes.
+    let elsewhere: [String: Any] = ["hooks": ["Custom": ["a": 1], "Other": "text"] as [String: Any]]
+    let elsewhereHome = home(elsewhere)
+    try? elsewhereHome.connect()
+    expect(elsewhereHome.isConnected, "another event's odd value does not block connecting")
+    try? elsewhereHome.disconnect()
+    expect(same(saved(elsewhereHome), elsewhere), "another event's odd value survives connect and disconnect")
+
+    // Your own empty arrays and objects stay.
+    for empty: [String: Any] in [["hooks": [String: Any]()], ["hooks": ["Stop": [Any]()]], ["hooks": ["Stop": [["hooks": [Any]()]]]]] {
+        expect(same(HookSetup.unmerged(empty), empty), "your own empty values stay: \(empty)")
+    }
+    let ownEmpty: [String: Any] = ["hooks": ["Custom": [Any](), "PreToolUse": [["hooks": [Any]()]]] as [String: Any]]
+    let ownEmptyHome = home(ownEmpty)
+    try? ownEmptyHome.connect(); try? ownEmptyHome.disconnect()
+    expect(same(saved(ownEmptyHome), ownEmpty), "your own empty values survive connect and disconnect")
+
+    // With no Buddy hook there, disconnect and the toggles leave the file exactly as it was.
+    let handWritten = Data(#"{"model":"x",   "hooks": {"Stop": [], "PreToolUse": [ {"hooks": []} ], "Custom": "text"}}"#.utf8)
+    let without: [(String, (HookSetup) throws -> Void)] = [
+        ("disconnect", { try $0.disconnect() }),
+        ("answers on", { try $0.setAnswers(true) }), ("answers off", { try $0.setAnswers(false) }),
+        ("approvals on", { try $0.setApprovals(true) }), ("approvals off", { try $0.setApprovals(false) }),
+    ]
+    for (what, run) in without {
+        let s = home(handWritten)
+        do { try run(s) } catch { expect(false, "no Buddy hook, \(what): threw \(error)") }
+        expect(bytes(s) == handWritten && backupCount(s) == 0, "no Buddy hook, \(what): byte-identical, no backup")
+    }
+    let again = home(["model": "x"])
+    try? again.connect()
+    let firstBytes = bytes(again)
+    try? again.connect()
+    expect(bytes(again) == firstBytes && backupCount(again) == 1, "a second connect writes nothing")
+
+    // MARK: a linked settings.json, its mode, and one that cannot be read (scratch folders only)
+    let files = FileManager.default
+    /// A scratch folder holding .claude and dotfiles; settings.json is left to the test.
+    func box() -> (root: URL, dotfiles: URL, setup: HookSetup) {
+        let root = scratch.appendingPathComponent("files-\(UUID().uuidString)", isDirectory: true)
+        let dir = root.appendingPathComponent(".claude", isDirectory: true), dotfiles = root.appendingPathComponent("dotfiles", isDirectory: true)
+        for folder in [dir.appendingPathComponent("hooks"), dotfiles] { try! files.createDirectory(at: folder, withIntermediateDirectories: true) }
+        return (root, dotfiles, HookSetup(claudeDir: dir, bundledHook: fakeHook))
+    }
+    let oldBytes = Data(#"{"env":{"TOKEN":"not-a-real-one"},"model":"x"}"#.utf8)
+    let oldSettings: [String: Any] = ["env": ["TOKEN": "not-a-real-one"], "model": "x"]
+    func put(_ data: Data, _ url: URL, mode: Int = 0o644) {
+        try! data.write(to: url)
+        try! files.setAttributes([.posixPermissions: mode], ofItemAtPath: url.path)
+    }
+    func chmod(_ url: URL, _ mode: Int) { try! files.setAttributes([.posixPermissions: mode], ofItemAtPath: url.path) }
+    func link(_ url: URL, to destination: String) { try! files.createSymbolicLink(atPath: url.path, withDestinationPath: destination) }
+    func destination(_ url: URL) -> String? { try? files.destinationOfSymbolicLink(atPath: url.path) }
+    /// The mode of the item itself (a link is not followed).
+    func mode(_ url: URL) -> Int { ((try? files.attributesOfItem(atPath: url.path))?[.posixPermissions] as? Int) ?? -1 }
+    func regular(_ url: URL) -> Bool { (try? files.attributesOfItem(atPath: url.path))?[.type] as? FileAttributeType == .typeRegular }
+    func names(_ folder: URL) -> [String] { ((try? files.contentsOfDirectory(atPath: folder.path)) ?? []).sorted() }
+    func data(_ url: URL) -> Data? { try? Data(contentsOf: url) }
+    func object(_ url: URL) -> [String: Any]? { data(url).flatMap { (try? JSONSerialization.jsonObject(with: $0)) as? [String: Any] } }
+    func backupFiles(_ s: HookSetup) -> [URL] {
+        names(s.claudeDir).filter { $0.hasPrefix("settings.json.bak-buddy-") }.map { s.claudeDir.appendingPathComponent($0) }
+    }
+
+    // Links: each stays as it was, and the file at the end of it is the one that changes.
+    for kind in ["file link", "relative link", "two-step chain", "linked claudeDir", "linked claudeDir and a relative link"] {
+        let (root, dotfiles, s) = box()
+        let real = dotfiles.appendingPathComponent("real.json")
+        var links: [URL] = []
+        put(oldBytes, real, mode: 0o600)
+        switch kind {
+        case "file link": link(s.settingsURL, to: real.path); links = [s.settingsURL]
+        case "relative link": link(s.settingsURL, to: "../dotfiles/real.json"); links = [s.settingsURL]
+        case "two-step chain":
+            let hop = dotfiles.appendingPathComponent("hop.json")
+            link(hop, to: "real.json"); link(s.settingsURL, to: "../dotfiles/hop.json"); links = [s.settingsURL, hop]
+        default:
+            // ~/.claude is a link into a folder one level deeper, so a relative link inside it only works from there.
+            let inner = root.appendingPathComponent("deep/claude", isDirectory: true)
+            try! files.createDirectory(at: inner.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try! files.moveItem(at: s.claudeDir, to: inner)
+            link(s.claudeDir, to: inner.path); links = [s.claudeDir]
+            if kind == "linked claudeDir" { try! files.moveItem(at: real, to: inner.appendingPathComponent("settings.json")) }
+            else { link(inner.appendingPathComponent("settings.json"), to: "../../dotfiles/real.json"); links.append(s.settingsURL) }
+        }
+        let changed = kind == "linked claudeDir" ? s.settingsURL : real
+        let before = links.map(destination), beside = names(dotfiles)
+        do { try s.connect() } catch { expect(false, "\(kind): connect threw \(error)") }
+        expect(links.map(destination) == before && before.allSatisfy { $0 != nil }, "\(kind): the links stay links")
+        expect(object(changed).map(HookSetup.hasBuddy) == true && mode(changed) == 0o600, "\(kind): the file is updated, still 0600")
+        let kept = backupFiles(s)
+        expect(kept.count == 1 && regular(kept[0]) && data(kept[0]) == oldBytes && mode(kept[0]) == 0o600,
+               "\(kind): the backup is a 0600 file with the old bytes")
+        do { try s.setAnswers(false); try s.disconnect() } catch { expect(false, "\(kind): switching off and disconnecting threw \(error)") }
+        expect(links.map(destination) == before && same(object(changed), oldSettings) && mode(changed) == 0o600,
+               "\(kind): disconnect puts the settings back through the links")
+        expect(names(dotfiles) == beside, "\(kind): no temp file beside the target")
+    }
+    for wanted in [0o600, 0o400, 0o664] {
+        let (_, _, s) = box()
+        put(oldBytes, s.settingsURL, mode: wanted)
+        do { try s.connect() } catch { expect(false, "mode \(String(wanted, radix: 8)): connect threw \(error)") }
+        expect(mode(s.settingsURL) == wanted && backupFiles(s).map(mode) == [wanted],
+               "mode \(String(wanted, radix: 8)): kept, and the backup is no wider")
+    }
+    let unset = box().setup
+    do { try unset.connect() } catch { expect(false, "no settings yet: connect threw \(error)") }
+    expect(unset.isConnected && regular(unset.settingsURL) && backupFiles(unset).isEmpty, "no settings yet: connects, nothing to back up")
+
+    // Something is there that cannot be read: every change throws, and nothing is written.
+    let every: [(String, (HookSetup) throws -> Void)] = [("connect", { try $0.connect() })] + without
+    let connected = try! JSONSerialization.data(withJSONObject: try! HookSetup.merged(oldSettings, answers: true))
+    let oldHook = Data("old hook\n".utf8)
+    for kind in ["mode 000", "a directory", "a link to nothing", "a link into a missing folder", "a link loop"] {
+        let (_, dotfiles, s) = box()
+        let gone = dotfiles.appendingPathComponent(kind == "a link into a missing folder" ? "unmounted/real.json" : "real.json")
+        switch kind {
+        case "mode 000": put(connected, s.settingsURL, mode: 0)
+        case "a directory": try! files.createDirectory(at: s.settingsURL, withIntermediateDirectories: false)
+        case "a link loop": link(s.settingsURL, to: "settings.json")
+        default: link(s.settingsURL, to: gone.path)
+        }
+        put(oldHook, s.hookURL)
+        let folder = names(s.claudeDir), pointed = destination(s.settingsURL)
+        for (what, run) in every {
+            var threw = false
+            do { try run(s) } catch { threw = true }
+            expect(threw, "\(kind), \(what): throws")
+            expect(names(s.claudeDir) == folder && names(dotfiles).isEmpty && destination(s.settingsURL) == pointed,
+                   "\(kind), \(what): nothing is written")
+            expect(data(s.hookURL) == oldHook, "\(kind), \(what): the hook file is untouched")
+        }
+        if kind == "mode 000" {
+            expect(s.health == .entryMissing, "health: settings that cannot be read, hook there")
+            try? files.removeItem(at: s.hookURL)
+            expect(s.health == .notInstalled, "health: settings that cannot be read, no hook")
+            expect(mode(s.settingsURL) == 0, "mode 000: the mode is unchanged")
+            chmod(s.settingsURL, 0o600)
+            expect(data(s.settingsURL) == connected, "mode 000: the bytes are unchanged")
+        }
+    }
+
+    // A save that cannot finish: throws, and leaves the link, the target and no temp file.
+    for kind in ["a target folder that cannot be written", "a locked target"] {
+        let (_, dotfiles, s) = box()
+        let real = dotfiles.appendingPathComponent("real.json")
+        put(connected, real)
+        link(s.settingsURL, to: real.path)
+        put(oldHook, s.hookURL)
+        let locked = kind == "a locked target"  // the temp file is written, then the rename over the target fails
+        if locked { expect(chflags(real.path, UInt32(UF_IMMUTABLE)) == 0, "\(kind): set up") } else { chmod(dotfiles, 0o500) }
+        for (what, run) in [every[1], every[3]] {  // disconnect and answers off, which both have something to write
+            var threw = false
+            do { try run(s) } catch { threw = true }
+            expect(threw && destination(s.settingsURL) == real.path && data(real) == connected, "\(kind), \(what): throws, link and target as they were")
+            expect(names(dotfiles) == ["real.json"] && data(s.hookURL) == oldHook, "\(kind), \(what): no temp file, hook untouched")
+            expect(backupFiles(s).isEmpty, "\(kind), \(what): no backup left of a save that did not happen")
+        }
+        if locked { _ = chflags(real.path, 0) } else { chmod(dotfiles, 0o700) }
+    }
+
+    // The signature follows the link, so an edit to the file behind it is noticed.
+    let (_, watchedFiles, watched) = box()
+    let watchedReal = watchedFiles.appendingPathComponent("real.json")
+    put(oldBytes, watchedReal)
+    link(watched.settingsURL, to: watchedReal.path)
+    let signature = watched.changeSignature
+    put(Data("{}".utf8), watchedReal)
+    expect(watched.changeSignature != signature, "signature moves when a linked settings.json is edited")
+
+    // MARK: settings.json edited while Buddy is saving (scratch folders only)
+    func json(_ object: [String: Any]) -> Data { try! JSONSerialization.data(withJSONObject: object) }
+    func adding(_ key: String, _ value: Int, to settings: [String: Any]) -> [String: Any] {
+        var settings = settings
+        settings[key] = value
+        return settings
+    }
+    let plain = try! HookSetup.merged(oldSettings)
+    let answering = try! HookSetup.merged(oldSettings, answers: true)
+    /// Each entry point with settings it has something to change in, and what it should make of the newer ones.
+    let entryPoints: [(String, [String: Any], (HookSetup) throws -> Void, ([String: Any]) -> [String: Any])] = [
+        ("connect", oldSettings, { try $0.connect() }, { try! HookSetup.merged($0, answers: true) }),
+        ("answers off", answering, { try $0.setAnswers(false) }, { try! HookSetup.merged($0) }),
+        ("approvals on", answering, { try $0.setApprovals(true) }, { try! HookSetup.merged($0, answers: true, approvals: true) }),
+        ("disconnect", answering, { try $0.disconnect() }, HookSetup.unmerged),
+    ]
+    /// A linked, 0600 settings.json holding `settings`, with a hook file in place.
+    func linked(_ settings: [String: Any]) -> (real: URL, dotfiles: URL, setup: HookSetup) {
+        let (_, dotfiles, s) = box()
+        let real = dotfiles.appendingPathComponent("real.json")
+        put(json(settings), real, mode: 0o600)
+        link(s.settingsURL, to: real.path)
+        put(oldHook, s.hookURL)
+        return (real, dotfiles, s)
+    }
+    let tidy = ["hooks", "settings.json"]  // ~/.claude with no backup and no temp file
+    for (what, start, run, expected) in entryPoints {
+        var (real, dotfiles, s) = linked(start)
+        let newer = json(adding("injected", 1, to: start))
+        var rounds: [Int] = []
+        s.beforeReplace = { rounds.append($0); if $0 == 1 { try! newer.write(to: real) } }
+        do { try run(s) } catch { expect(false, "one edit, \(what): threw \(error)") }
+        expect(rounds == [1, 2] && same(object(real), expected(adding("injected", 1, to: start))),
+               "one edit, \(what): the result holds the edit and Buddy's change")
+        expect(destination(s.settingsURL) == real.path && mode(real) == 0o600, "one edit, \(what): link and mode kept")
+        let kept = backupFiles(s)
+        expect(kept.count == 1 && data(kept[0]) == newer && mode(kept[0]) == 0o600, "one edit, \(what): one backup, of the bytes replaced")
+        expect(names(dotfiles) == ["real.json"] && names(s.claudeDir).count == 3, "one edit, \(what): no temp file left")
+
+        var (busy, busyFiles, b) = linked(start)
+        var last = Data(), tries = 0
+        b.beforeReplace = { tries += 1; last = json(adding("round", $0, to: start)); try! last.write(to: busy) }
+        var gaveUp = false
+        do { try run(b) } catch HookSetup.SetupError.changedMeanwhile { gaveUp = true } catch { expect(false, "every round, \(what): threw \(error)") }
+        expect(gaveUp && tries == HookSetup.saveRounds && data(busy) == last, "every round, \(what): gives up and leaves the last edit")
+        expect(names(busyFiles) == ["real.json"] && names(b.claudeDir) == tidy, "every round, \(what): no temp file or backup left")
+        expect(destination(b.settingsURL) == busy.path, "every round, \(what): the link stays")
+        // connect has installed its hook by then; disconnect must not have removed it.
+        expect(data(b.hookURL) == (what == "connect" ? data(fakeHook) : oldHook), "every round, \(what): the hook file is as expected")
+        if what == "connect" { expect(b.health == .entryMissing, "every round, connect: health asks for a repair") }
+
+        var (bad, badFiles, c) = linked(start)
+        let garbage = Data("{ half".utf8)
+        c.beforeReplace = { _ in try! garbage.write(to: bad) }
+        var threw = false
+        do { try run(c) } catch { threw = true }
+        expect(threw && data(bad) == garbage, "invalid JSON in between, \(what): throws and leaves it")
+        expect(names(badFiles) == ["real.json"] && names(c.claudeDir) == tidy, "invalid JSON in between, \(what): nothing left behind")
+        expect(data(c.hookURL) == (what == "connect" ? data(fakeHook) : oldHook), "invalid JSON in between, \(what): the hook file is as expected")
+    }
+    // Choices are read from the newer file, not the one read first.
+    let choices: [(String, [String: Any], (HookSetup) throws -> Void, [String: Any], [String: Any])] = [
+        ("answers off keeps approvals just turned on", answering, { try $0.setAnswers(false) },
+         try! HookSetup.merged(oldSettings, answers: true, approvals: true), try! HookSetup.merged(oldSettings, approvals: true)),
+        ("approvals on keeps answers just turned off", answering, { try $0.setApprovals(true) },
+         plain, try! HookSetup.merged(oldSettings, approvals: true)),
+        ("connect keeps answers off in a connection just made", oldSettings, { try $0.connect() },
+         adding("injected", 1, to: plain), adding("injected", 1, to: plain)),
+    ]
+    for (what, start, run, newer, wanted) in choices {
+        var (real, _, s) = linked(start)
+        s.beforeReplace = { if $0 == 1 { try! json(newer).write(to: real) } }
+        do { try run(s) } catch { expect(false, "\(what): threw \(error)") }
+        expect(same(object(real), wanted), "\(what)")
+    }
+    // Buddy's hooks removed in between: the switches must not put them back.
+    let switches: [(String, (HookSetup) throws -> Void)] = [("answers on", { try $0.setAnswers(true) }), ("approvals on", { try $0.setApprovals(true) })]
+    for (what, run) in switches {
+        var (real, dotfiles, s) = linked(plain)
+        var tries = 0
+        s.beforeReplace = { _ in tries += 1; try! oldBytes.write(to: real) }
+        do { try run(s) } catch { expect(false, "disconnected in between, \(what): threw \(error)") }
+        expect(tries == 1 && data(real) == oldBytes, "disconnected in between, \(what): writes nothing")
+        expect(names(dotfiles) == ["real.json"] && names(s.claudeDir) == tidy, "disconnected in between, \(what): nothing left behind")
+    }
+    var unmergeable = linked(oldSettings)
+    let textHooks = json(["hooks": "off"])
+    unmergeable.setup.beforeReplace = { [real = unmergeable.real] _ in try! textHooks.write(to: real) }
+    var unmergeableRefused = false
+    do { try unmergeable.setup.connect() } catch HookSetup.SetupError.unreadableSettings { unmergeableRefused = true } catch {}
+    expect(unmergeableRefused && data(unmergeable.real) == textHooks && names(unmergeable.setup.claudeDir) == tidy,
+           "hooks made unreadable in between: connect refuses and leaves it")
+    // The link pointed somewhere else in between, at the same bytes.
+    var (first1, moved, retargeted) = linked(oldSettings)
+    let second = moved.appendingPathComponent("second.json")
+    put(json(oldSettings), second)
+    let firstBefore = data(first1)
+    retargeted.beforeReplace = { [url = retargeted.settingsURL] in
+        if $0 == 1 { try! files.removeItem(at: url); link(url, to: second.path) }
+    }
+    do { try retargeted.connect() } catch { expect(false, "retargeted link: connect threw \(error)") }
+    expect(data(first1) == firstBefore && object(second).map(HookSetup.hasBuddy) == true && destination(retargeted.settingsURL) == second.path,
+           "retargeted link: the file it now points to is the one changed")
+    expect(names(moved) == ["real.json", "second.json"], "retargeted link: no temp file left")
+    // A file that appears, or vanishes, while Buddy is saving.
+    var created = box().setup
+    created.beforeReplace = { [url = created.settingsURL] in if $0 == 1 { try! oldBytes.write(to: url) } }
+    do { try created.connect() } catch { expect(false, "created in between: connect threw \(error)") }
+    expect(same(object(created.settingsURL), answering), "created in between: its settings are kept")
+    expect(backupFiles(created).count == 1 && backupFiles(created).first.flatMap(data) == oldBytes, "created in between: backed up")
+    var deleted = box().setup
+    put(oldBytes, deleted.settingsURL)
+    deleted.beforeReplace = { [url = deleted.settingsURL] in if $0 == 1 { try! files.removeItem(at: url) } }
+    do { try deleted.connect() } catch { expect(false, "deleted in between: connect threw \(error)") }
+    expect(same(object(deleted.settingsURL), try! HookSetup.merged([:], answers: true)) && names(deleted.claudeDir) == tidy,
+           "deleted in between: what was deleted does not come back, and there is nothing to back up")
+
+    // MARK: scripts/hooks.py refuses a settings.json that changed while it worked
+    let script = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("scripts/hooks.py")
+    // Runs the script with an edit made right after it has read the settings.
+    let driver = """
+    import sys
+    script, action, newer = sys.argv[1:4]
+    module = {"__name__": "hooks", "__file__": script}
+    exec(compile(open(script).read(), script, "exec"), module)
+    strip = module["strip"]
+    def strip_then_edit(settings):
+        strip(settings)
+        if newer:
+            module["SETTINGS"].write_text(newer)
+    module["strip"] = strip_then_edit
+    sys.argv = [script, action]
+    module["main"]()
+    """
+    for action in ["install", "uninstall"] {
+        for newer in [#"{"injected":1}"#, ""] {
+            let (root, _, s) = box()
+            put(json(action == "install" ? oldSettings : answering), s.settingsURL)  // something to change
+            put(oldHook, s.hookURL)
+            let oldScript = s.claudeDir.appendingPathComponent("hooks/buddy-hook.sh")
+            put(oldHook, oldScript)
+            let p = Process()
+            p.executableURL = URL(fileURLWithPath: "/usr/bin/env")
+            p.arguments = ["python3", "-c", driver, script.path, action, newer]
+            p.environment = ProcessInfo.processInfo.environment.merging(["HOME": root.path]) { _, new in new }
+            p.standardOutput = FileHandle.nullDevice
+            p.standardError = FileHandle.nullDevice
+            do { try p.run(); p.waitUntilExit() } catch { expect(false, "hooks.py \(action): did not run: \(error)") }
+            if newer.isEmpty {
+                expect(p.terminationStatus == 0 && !files.fileExists(atPath: oldScript.path), "hooks.py \(action), no edit: succeeds")
+                expect(files.fileExists(atPath: s.hookURL.path) == (action == "install"), "hooks.py \(action), no edit: hook file")
+            } else {
+                expect(p.terminationStatus == 1 && data(s.settingsURL) == Data(newer.utf8), "hooks.py \(action): a changed file is refused")
+                expect(backupFiles(s).isEmpty && files.fileExists(atPath: oldScript.path) && files.fileExists(atPath: s.hookURL.path),
+                       "hooks.py \(action): no backup, and no hook file is removed")
+            }
+        }
+    }
 
     // MARK: hook health (scratch home only)
     let healthDir = scratch.appendingPathComponent("health-home/.claude", isDirectory: true)
@@ -407,6 +864,187 @@ MainActor.assumeIsolated {
     try! Data("{}".utf8).write(to: healthSetup.settingsURL)
     try! healthSetup.connect()
     expect(HookSetup.health(claudeDir: healthDir, bundledHook: nil) == .healthy, "health: no bundled hook, connected is healthy")
+    // MARK: a failed change says why, and the switches show the real state (scratch folders only)
+    typealias Failed = HookSetup.SetupError
+    let did = "Buddy did not change"
+    let jsonError: Error = { do { _ = try JSONSerialization.jsonObject(with: Data("{ half".utf8)); return Failed.missingHook } catch { return error } }()
+    let denied: Error = POSIXError(.EACCES)
+    let causes: [(String, Error, [String])] = [
+        ("missing hook", Failed.missingHook, ["missing its hook program", "Download Buddy again"]),
+        ("unreadable settings", Failed.unreadableSettings, ["not laid out as Buddy expects", "Fix it, then try again."]),
+        ("changed meanwhile", Failed.changedMeanwhile, ["kept changing", "Try again in a moment."]),
+        ("not connected", Failed.notConnected, ["is not in", "Press Connect on the Status tab."]),
+        ("invalid JSON", jsonError, ["is not valid JSON", "Fix it, then try again."]),
+        ("permission", denied, [denied.localizedDescription + ". " + did, "read and write", "then try again."]),
+        ("hook not copied", Failed.hookNotCopied(denied), [denied.localizedDescription + ". Buddy could not copy its hook into ~/.claude/hooks", "did not change ~/.claude/settings.json", "that folder, then try again."]),
+    ]
+    for (what, error, parts) in causes {
+        let words = HookSetup.failureWords(error)
+        expect(parts.allSatisfy(words.contains), "words, \(what): \(words)")
+        expect(what == "not connected" || what == "hook not copied" || words.contains(did), "words, \(what): says settings.json was not changed")
+        expect(!words.contains("\u{2014}") && !words.contains("backup") && !words.lowercased().contains("nothing was"), "words, \(what): no claim that may be false")
+    }
+    let fileError = NSError(domain: NSCocoaErrorDomain, code: NSFileWriteNoPermissionError)
+    expect(HookSetup.failureWords(fileError).hasPrefix(fileError.localizedDescription), "words: a file error keeps the system's description")
+
+    typealias Control = HookConnection.Control
+    let changes: [(String, Control, (inout HookConnection, Bool) -> Void, (HookConnection) -> Bool)] = [
+        ("answers", .answers, { $0.setAnswers($1) }, { $0.answers }),
+        ("approvals", .approvals, { $0.setApprovals($1) }, { $0.approvals }),
+    ]
+    /// A connection on a scratch home with both switches as given, read once.
+    func connection(_ on: Bool) -> HookConnection {
+        let s = box().setup
+        put(json(try! HookSetup.merged(oldSettings, answers: on, approvals: on)), s.settingsURL)
+        try! files.copyItem(at: fakeHook, to: s.hookURL)
+        var c = HookConnection(setup: s)
+        c.refresh()
+        return c
+    }
+    /// Each breaks a connected home so the next save throws, and returns how to mend it.
+    let breakages: [(String, (inout HookConnection) -> () -> Void, String)] = [
+        ("an event that is not a list", { c in
+            let url = c.setup.settingsURL, good = data(url)!
+            var settings = object(url)!
+            var hooks = settings["hooks"] as! [String: Any]
+            hooks["Stop"] = "off"
+            settings["hooks"] = hooks
+            put(json(settings), url)
+            return { put(good, url) }
+        }, "not laid out"),
+        ("invalid JSON", { c in
+            let url = c.setup.settingsURL, good = data(url)!
+            put(Data("{ half".utf8), url)
+            return { put(good, url) }
+        }, "not valid JSON"),
+        ("a folder that cannot be written", { c in
+            let dir = c.setup.claudeDir
+            chmod(dir, 0o500)
+            return { chmod(dir, 0o700) }
+        }, "read and write"),
+        ("a file that keeps changing", { c in
+            let url = c.setup.settingsURL
+            var settings = object(url)!
+            c.setup.beforeReplace = { settings["round"] = $0; try! json(settings).write(to: url) }
+            return {}
+        }, "kept changing"),
+    ]
+    for (name, control, set, value) in changes {
+        for (breakage, damage, words) in breakages {
+            for wasOn in [true, false] {
+                let what = "\(name) turned \(wasOn ? "off" : "on"), \(breakage)"
+                var c = connection(wasOn)
+                expect(value(c) == wasOn && c.failure == nil, "\(what): set up")
+                let mend = damage(&c)
+                var before = data(c.setup.settingsURL)!
+                set(&c, !wasOn)
+                if breakage == "a file that keeps changing" { before = data(c.setup.settingsURL)!; c.setup.beforeReplace = nil }
+                expect(c.failure?.control == control && c.failure?.message.contains(words) == true, "\(what): says why, got \(c.failure?.message ?? "nothing")")
+                expect(value(c) == wasOn, "\(what): the switch stays as it was")
+                expect(data(c.setup.settingsURL) == before, "\(what): settings.json is byte for byte the same")
+                c.refresh()
+                expect(c.failure != nil && value(c) == wasOn, "\(what): the next look keeps the message")
+                mend()
+                set(&c, !wasOn)
+                expect(c.failure == nil && value(c) == !wasOn, "\(what): a success clears it")
+            }
+        }
+        // Switching on with Buddy's entries gone, or with `hooks` that cannot hold them, is not a silent nothing.
+        for (settings, words) in [(oldBytes, "Press Connect"), (json(["hooks": "off"]), "not laid out")] {
+            var c = connection(false)
+            put(settings, c.setup.settingsURL)
+            set(&c, true)
+            expect(c.failure?.message.contains(words) == true && !value(c) && data(c.setup.settingsURL) == settings, "\(name) on with no entry: \(words)")
+            expect(!c.connected, "\(name) on with no entry: the message is there with the switch disabled")
+            set(&c, false)
+            expect(c.failure == nil && !value(c) && data(c.setup.settingsURL) == settings, "\(name) off with no entry: already off")
+        }
+        // The message goes when the file is fixed, without another click.
+        var c = connection(true)
+        let mend = breakages[1].1(&c)
+        set(&c, false)
+        expect(c.failure != nil, "\(name): failed")
+        mend()
+        c.refresh()
+        expect(c.failure == nil && value(c), "\(name): a fixed file clears the message")
+    }
+
+    // Connect.
+    let broken: [(String, Data?, String)] = [
+        ("invalid JSON", Data("{ half".utf8), "not valid JSON"),
+        ("not an object", Data("[]".utf8), "not laid out"),
+        ("hooks not an object", json(["hooks": "off"]), "not laid out"),
+        ("a dangling link", nil, "is a link"),
+    ]
+    for (what, content, words) in broken {
+        let (_, dotfiles, s) = box()
+        if let content { put(content, s.settingsURL) } else { link(s.settingsURL, to: dotfiles.appendingPathComponent("gone.json").path) }
+        var c = HookConnection(setup: s)
+        c.refresh()
+        c.connect()
+        expect(c.failure?.control == .connect && c.failure?.message.contains(words) == true, "connect, \(what): \(c.failure?.message ?? "nothing")")
+        expect(content.map { data(s.settingsURL) == $0 } ?? (destination(s.settingsURL) != nil), "connect, \(what): settings.json as it was")
+        c.refresh()
+        expect(c.failure != nil && !c.connected, "connect, \(what): the message stays")
+        try? files.removeItem(at: s.settingsURL)
+        put(oldBytes, s.settingsURL)
+        c.refresh()
+        expect(c.failure == nil, "connect, \(what): gone once the file is fixed")
+        c.connect()
+        expect(c.failure == nil && c.connected && c.answers, "connect, \(what): then connects")
+    }
+    var bare = box().setup
+    bare = HookSetup(claudeDir: bare.claudeDir, bundledHook: nil)
+    put(oldBytes, bare.settingsURL)
+    var noHook = HookConnection(setup: bare)
+    noHook.connect()
+    expect(noHook.failure?.message == HookSetup.failureWords(Failed.missingHook) && data(bare.settingsURL) == oldBytes, "connect, no bundled hook: says so")
+    // A connect that gives up has already copied the hook: the message must outlast its own refresh.
+    var half = box().setup
+    put(oldBytes, half.settingsURL)
+    chmod(half.claudeDir, 0o500)
+    var halfway = HookConnection(setup: half)
+    halfway.refresh()
+    halfway.connect()
+    expect(files.fileExists(atPath: half.hookURL.path) && halfway.failure != nil && data(half.settingsURL) == oldBytes,
+           "connect, folder that cannot be written: hook copied, settings untouched, message shown")
+    halfway.refresh()
+    expect(halfway.failure != nil, "connect, folder that cannot be written: the message stays")
+    chmod(half.claudeDir, 0o700)
+    halfway.connect()
+    expect(halfway.failure == nil && halfway.connected, "connect, folder mended: clears")
+
+    // Disconnect.
+    for (breakage, damage, words) in breakages where breakage != "an event that is not a list" {
+        var c = connection(true)
+        let mend = damage(&c)
+        var before = data(c.setup.settingsURL)!
+        c.disconnect()
+        if breakage == "a file that keeps changing" { before = data(c.setup.settingsURL)!; c.setup.beforeReplace = nil }
+        expect(c.failure?.control == .disconnect && c.failure?.message.contains(words) == true, "disconnect, \(breakage): \(c.failure?.message ?? "nothing")")
+        expect(data(c.setup.settingsURL) == before && files.fileExists(atPath: c.setup.hookURL.path), "disconnect, \(breakage): settings and hook stay")
+        expect(c.answers, "disconnect, \(breakage): the switches stay")
+        mend()
+        c.disconnect()
+        expect(c.failure == nil && !c.connected && !c.answers, "disconnect, \(breakage): then disconnects")
+    }
+
+    // The quiet refresh after an update.
+    var outdated = connection(true)
+    let hooksDir = outdated.setup.hookURL.deletingLastPathComponent()
+    put(Data("older\n".utf8), outdated.setup.hookURL)
+    chmod(hooksDir, 0o500)
+    outdated.updateHook()
+    expect(outdated.failure?.control == .connect && outdated.failure?.message.contains("into ~/.claude/hooks") == true && outdated.health == .binaryStale,
+           "hook refresh that fails: says why where the banner shows")
+    let settingsBefore = data(outdated.setup.settingsURL)
+    outdated.connect()
+    expect(outdated.failure?.message.contains("into ~/.claude/hooks") == true && data(outdated.setup.settingsURL) == settingsBefore,
+           "connect with a hooks folder that cannot be written: names that folder, settings untouched")
+    chmod(hooksDir, 0o700)
+    outdated.updateHook()
+    expect(outdated.failure == nil && outdated.health == .healthy, "hook refresh that works: clears")
+
     // MARK: launch action after an update
     typealias LA = HookSetup.LaunchAction
     expect(HookSetup.launchAction(lastSeenVersion: "1 (1)", currentVersion: "2 (2)", health: .binaryStale) == LA.silentRefresh, "launch: updated app + stale hook refreshes silently")
@@ -587,7 +1225,7 @@ MainActor.assumeIsolated {
     expect(order.ordered.map(\.id) == ["orange", "green", "blue"], "green stays above blue after hovering, got \(order.ordered.map(\.id))")
 
     // MARK: settings: two sounds, the old single switch carried over, retries switchable
-    let soundDefaults = UserDefaults(suiteName: "buddy-tests-sound-\(UUID().uuidString)")!
+    let soundDefaults = UserDefaults(suiteName: scratchSuite("buddy-tests-sound-\(UUID().uuidString)"))!
     soundDefaults.set(true, forKey: "muted")  // a pre-0.4 "Sounds off"
     var heard: [String] = []
     let soundClock = Date()
@@ -648,6 +1286,152 @@ MainActor.assumeIsolated {
     expect(!ExactUsage.Failure.keychainDenied.signInHelps, "a refused keychain prompt does not offer Sign In")
     expect(!ExactUsage.Failure.offline.signInHelps && !ExactUsage.Failure.unreadable.signInHelps,
            "network and format failures do not offer Sign In")
+
+    // MARK: exact usage, rate limits (injected answers and clock; fetch() is never called)
+    do {
+        let start = Date(timeIntervalSince1970: 1_800_000_000)
+        func at(_ s: TimeInterval) -> Date { start.addingTimeInterval(s) }
+        func body(session: TimeInterval, week: TimeInterval) -> Data {
+            let f = ISO8601DateFormatter()
+            return Data(#"{"five_hour":{"utilization":40,"resets_at":"\#(f.string(from: at(session)))"},"seven_day":{"utilization":17,"resets_at":"\#(f.string(from: at(week)))"}}"#.utf8)
+        }
+        func answer(_ status: Int, _ headers: [String: String] = [:], _ data: Data = Data(), at s: TimeInterval = 0) -> Result<UsageReading, ExactUsage.Failure> {
+            ExactUsage.answer(status: status, headers: headers, body: data, now: at(s))
+        }
+        let good = body(session: 4 * 3600, week: 3 * 86400)
+        let local = UsageReading(session: .init(percent: 5, resetsAt: nil), week: nil, exact: false)
+
+        // What an answer means.
+        if case .failure(let f) = answer(429) {
+            expect(!f.signInHelps, "a 429 does not offer Sign In")
+            expect(f.message == "Anthropic is limiting usage requests right now. Buddy will try again by itself.", "429 message: \(f.message)")
+            expect(!f.message.lowercased().contains("sign") && !f.message.contains("Terminal"), "429 gives no sign-in advice")
+        } else { expect(false, "a 429 is a failure") }
+        if case .failure(let f) = answer(401) {
+            expect(f == .refused(401) && f.signInHelps && f.message.contains("refresh the sign-in"), "401 keeps its sign-in advice")
+        } else { expect(false, "a 401 is a failure") }
+        if case .failure(let f) = answer(503) {
+            expect(!f.signInHelps && !f.message.contains("sign-in"), "a 5xx gives no sign-in advice")
+        } else { expect(false, "a 503 is a failure") }
+        expect((try? answer(200, [:], good).get())?.session?.percent == 40, "200 parses")
+        expect(answer(200, [:], Data("{}".utf8)) == .failure(.unreadable), "200 with another shape is unreadable")
+
+        // Retry-After.
+        func after(_ v: String?) -> TimeInterval? { ExactUsage.retryAfter(v, now: start) }
+        expect(after("600") == 600 && after(" 90 ") == 90, "Retry-After seconds")
+        expect(after("5") == 60 && after("999999") == 3600 && after(String(repeating: "9", count: 400)) == 3600, "Retry-After clamped")
+        for junk in [nil, "", "0", "-30", "1.5", "nan", "inf", "soon"] { expect(after(junk) == nil, "Retry-After ignores \(junk ?? "nil")") }
+        let http = DateFormatter()
+        http.locale = Locale(identifier: "en_US_POSIX"); http.timeZone = TimeZone(identifier: "GMT")
+        http.dateFormat = "EEE, dd MMM yyyy HH:mm:ss 'GMT'"
+        expect(after(http.string(from: at(900))) == 900, "Retry-After HTTP date")
+        expect(after(http.string(from: at(-900))) == nil, "a past Retry-After date is ignored")
+        expect(answer(429, ["retry-after": "700"]) == .failure(.rateLimited(retryAfter: 700)), "header name in any case")
+
+        // Waits: no ticket until they are over, longer each 429 in a row, capped, reset by a success.
+        var gate = ExactUsageGate()
+        var clock: TimeInterval = 0
+        func ask(_ result: Result<UsageReading, ExactUsage.Failure>) -> (reading: UsageReading, log: String?)? {
+            guard let t = gate.begin(now: at(clock)) else { return nil }
+            return gate.finish(t, result, local: local, now: at(clock))
+        }
+        func waited() -> TimeInterval { (gate.waitUntil ?? at(clock)).timeIntervalSince(at(clock)) }
+        var waits: [TimeInterval] = [], logs = 0
+        for _ in 0..<5 {
+            let out = ask(answer(429))
+            if out?.log != nil { logs += 1 }
+            waits.append(waited())
+            let w = waited()
+            expect(gate.begin(now: at(clock + w - 1)) == nil, "no request during the wait")
+            clock += w
+        }
+        expect(waits == [300, 600, 1200, 1800, 1800], "backoff doubles to a cap: \(waits)")
+        expect(logs == 1, "a run of 429s is logged once, got \(logs)")
+        expect(ask(answer(200, [:], good)) != nil && gate.waitUntil == nil, "a success ends the wait")
+        _ = ask(answer(429))
+        expect(waited() == 300, "a success starts the backoff over")
+        clock += 300
+        _ = ask(answer(429, ["Retry-After": "3000"]))
+        expect(waited() == 3000, "a longer Retry-After is honoured")
+        clock += 3000
+        _ = ask(answer(429, ["Retry-After": "90"]))
+        expect(waited() == 1200, "a shorter Retry-After never shortens the backoff")
+        clock += 1200
+        expect(ask(answer(429))?.log == nil, "still the same run")
+        clock += ExactUsageGate.quietAfterLimit
+        expect(ask(answer(429))?.log != nil, "logged again after a quiet hour")
+
+        // The pattern in the log: success, 429, success, 429, on the 3-minute tick.
+        gate = ExactUsageGate(); clock = 0; logs = 0
+        var serviceAnswers = 0, skipped = 0
+        for tick in 0..<12 {
+            clock = TimeInterval(tick) * 180
+            let status = serviceAnswers % 2 == 0 ? 200 : 429
+            guard let out = ask(answer(status, [:], good)) else {
+                skipped += 1
+                let held = gate.shownWhileLimited(local: local, now: at(clock))
+                expect(held.exact && !held.needsSignIn && held.session?.percent == 40, "numbers stay exact through the wait")
+                continue
+            }
+            serviceAnswers += 1
+            if out.log != nil { logs += 1 }
+            expect(out.reading.exact && !out.reading.needsSignIn && out.reading.week?.percent == 17, "numbers stay exact, never a sign-in flag")
+        }
+        expect(skipped > 0 && logs == 1, "alternating 429s skip a tick and log once: skipped \(skipped), logs \(logs)")
+
+        // The kept reading: stamped with its own time, windows drop at their reset, then the estimate.
+        gate = ExactUsageGate(); clock = 0
+        _ = ask(answer(200, [:], body(session: 3600, week: 7200)))
+        clock = 180
+        let held = ask(answer(429))!.reading
+        expect(held.exact && held.asOf == at(0) && held.note != nil, "kept numbers carry the time they were read")
+        expect(held == gate.shownWhileLimited(local: local, now: at(400)), "the kept reading is equal from tick to tick")
+        let weekOnly = gate.shownWhileLimited(local: local, now: at(3600))
+        expect(weekOnly.session == nil && weekOnly.week != nil && weekOnly.exact, "a reset window is dropped")
+        let gone = gate.shownWhileLimited(local: local, now: at(7200))
+        expect(!gone.exact && gone.session?.percent == 5 && gone.asOf == nil && !gone.needsSignIn && gone.note != nil,
+               "nothing valid left: the estimate with the note")
+        gate = ExactUsageGate(); clock = 0
+        _ = ask(.success(UsageReading(session: .init(percent: 0, resetsAt: nil), week: nil, exact: true)))
+        expect(!gate.shownWhileLimited(local: local, now: at(UsageReading.sessionLength)).exact, "a window with no reset still ages out")
+        gate = ExactUsageGate()
+        expect(ask(answer(429))!.reading.exact == false, "a 429 before any success shows the estimate")
+
+        // A sign-in failure drops the kept numbers; a dropped connection does not.
+        gate = ExactUsageGate(); clock = 0
+        _ = ask(answer(200, [:], good))
+        _ = ask(.failure(.offline))
+        expect(gate.shownWhileLimited(local: local, now: at(1)).exact, "offline keeps the last numbers for a later 429")
+        let refused = ask(answer(401))!
+        expect(refused.reading.needsSignIn && refused.log != nil, "401 asks for sign-in and is logged")
+        expect(ask(answer(401))!.log == nil, "the same problem is logged once")
+        expect(ask(answer(429))!.reading.exact == false, "a sign-in failure dropped the kept numbers")
+
+        // A change of account forgets the numbers and the wait; an unreadable account file does not.
+        gate = ExactUsageGate(); clock = 0
+        gate.follow(account: AccountTag(app: "a", code: "one"))
+        _ = ask(answer(200, [:], good))
+        _ = ask(answer(429))
+        gate.follow(account: nil)
+        gate.follow(account: AccountTag(app: "a", code: nil))
+        gate.follow(account: AccountTag(app: "a", code: "one"))
+        expect(gate.isWaiting(now: at(1)), "an account that cannot be read is not a change")
+        gate.follow(account: AccountTag(app: "a", code: "two"))
+        expect(!gate.isWaiting(now: at(1)) && !gate.shownWhileLimited(local: local, now: at(1)).exact,
+               "a new account clears the wait and the numbers")
+
+        // One request at a time, and an answer from before a reset is dropped.
+        gate = ExactUsageGate()
+        let first = gate.begin(now: at(0))!
+        expect(gate.begin(now: at(0)) == nil, "no second request while one is out")
+        gate.reset()
+        expect(gate.finish(first, answer(429), local: local, now: at(1)) == nil && gate.waitUntil == nil, "a stale answer is dropped")
+        expect(gate.begin(now: at(1)) != nil, "a reset allows a new request")
+
+        // Settings' status row.
+        let row = StatusSummary.usageRow(exactUsageOn: true, usage: held, now: at(720))
+        expect(row.value == "On, rate limited; showing numbers from 12 min ago", "status row says the age: \(row.value)")
+    }
     expect(ClaudeAccount.parse(Data(#"{"loggedIn":true,"email":"a@b.c","orgName":"Org"}"#.utf8)) == ClaudeAccount(email: "a@b.c", orgName: "Org"),
            "auth status gives the signed-in account")
     expect(ClaudeAccount.parse(Data(#"{"loggedIn":false}"#.utf8)) == nil, "signed out reads as no account")
@@ -757,10 +1541,9 @@ if let hook = ProcessInfo.processInfo.environment["BUDDY_HOOK"] {
         let pipe = Pipe()
         p.standardInput = pipe
         try! p.run()
-        pipe.fileHandleForWriting.write(Data(input.utf8))
-        try! pipe.fileHandleForWriting.close()
-        p.waitUntilExit()
-        expect(p.terminationStatus == 0, "hook exits 0")
+        try? pipe.fileHandleForWriting.write(contentsOf: Data(input.utf8))  // fails if the hook is already gone
+        try? pipe.fileHandleForWriting.close()
+        expectHookExit(p, "hook \(event)")
     }
     let inbox = URL(fileURLWithPath: home).appendingPathComponent("Library/Application Support/Buddy/inbox")
     run("Stop", #"{"session_id":"S"}"#)
@@ -785,6 +1568,41 @@ if let hook = ProcessInfo.processInfo.environment["BUDDY_HOOK"] {
     let usedFile = try! FileManager.default.contentsOfDirectory(at: inbox, includingPropertiesForKeys: nil)[0]
     expect(HookEvent(data: try! Data(contentsOf: usedFile), date: Date())?.toolUseID == "toolu_9", "and the call's id, not one in its output")
     expect(parsed?.host == Host(bundleID: "com.apple.Terminal", desktopSessionID: "local_1x", tty: ""), "header sanitized: \(String(describing: parsed?.host))")
+    try! FileManager.default.removeItem(at: usedFile)
+
+    // Every entry point, on input it should shrug off. "Answer" and "Approve" wait for a reply, so each gets an empty one.
+    let odd: [Data] = [Data(), Data(#"{"session_id":"S","tool_name":"Ba"#.utf8), Data([0xff, 0xfe, 0x00, 0x80]),
+                       Data((#"{"session_id":"\#(String(repeating: "a", count: 9000))","tool_name":"Bash"}"#).utf8),
+                       Data(#"{"session_id":"S","tool_name":"Bash","x":""#.utf8) + Data(repeating: UInt8(ascii: "y"), count: 65536)]
+    let names = HookSetup.events.map { [$0] } + [["Answer"], ["Approve"], [], ["Unknown"]]
+    for arguments in names {
+        for (index, input) in odd.enumerated() {
+            let what = "hook \(arguments.first ?? "with no event"), odd input \(index)"
+            let p = Process()
+            p.executableURL = URL(fileURLWithPath: hook)
+            p.arguments = arguments
+            p.environment = ["HOME": home]
+            let file = URL(fileURLWithPath: home).appendingPathComponent("odd.in")
+            try! input.write(to: file)
+            p.standardInput = try! FileHandle(forReadingFrom: file)
+            p.standardOutput = FileHandle.nullDevice
+            try! p.run()
+            let deadline = Date().addingTimeInterval(2)
+            while p.isRunning && Date() < deadline {
+                for f in (try? FileManager.default.contentsOfDirectory(at: inbox, includingPropertiesForKeys: nil)) ?? [] where f.pathExtension == "json" {
+                    // "tmp.XXXXXX.json": the hook waits for "answer.XXXXXX".
+                    try? Data().write(to: inbox.appendingPathComponent("answer." + f.deletingPathExtension().pathExtension), options: .atomic)
+                    try? FileManager.default.removeItem(at: f)
+                }
+                Thread.sleep(forTimeInterval: 0.002)
+            }
+            let stuck = p.isRunning
+            if stuck { p.terminate() }
+            expectHookExit(p, what, sent: stuck ? SIGTERM : nil)
+            expect(!stuck, "\(what): finishes")
+            for f in (try? FileManager.default.contentsOfDirectory(at: inbox, includingPropertiesForKeys: nil)) ?? [] { try? FileManager.default.removeItem(at: f) }
+        }
+    }
 } else {
     print("skipped hook binary tests (BUDDY_HOOK not set)")
 }
@@ -834,7 +1652,7 @@ do {
     expect(UsageReading(session: s, week: .init(percent: 45, resetsAt: nil), exact: true).shown(.week, limitPaused: false)?.isWeek == false,
            "a week with no reset time: the session")
     MainActor.assumeIsolated {
-        let st = Store(defaults: UserDefaults(suiteName: "buddy-tests-window-\(UUID().uuidString)")!, sound: { _ in }, now: { now })
+        let st = Store(defaults: UserDefaults(suiteName: scratchSuite("buddy-tests-window-\(UUID().uuidString)"))!, sound: { _ in }, now: { now })
         expect(st.notchWindow == .session, "the pill shows the session by default")
         st.notchWindow = .week
         expect(st.notchWindow == .week, "the choice is kept")

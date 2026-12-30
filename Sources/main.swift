@@ -28,8 +28,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, SPUStandardUserDriverD
     let habitKeeper = HabitKeeper()
     let limitKeeper = LimitKeeper()
     var usageTimer: Timer?
-    /// The last exact-usage problem logged, so the same one isn't logged every 3 minutes.
-    var lastUsageNote: String?
+    /// Exact usage between refreshes: the wait after a 429, the last numbers read, what was logged.
+    var usageGate = ExactUsageGate()
     /// When Buddy last asked Claude Code to renew an expired sign-in (at most every 10 minutes).
     var lastRenewal = Date.distantPast
     /// Holds the display awake while Auto waits (Settings → Keep the Mac awake…).
@@ -247,7 +247,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, SPUStandardUserDriverD
                         if self.store.habits != habits { self.store.habits = habits }
                         if self.store.habitData != habitData { self.store.habitData = habitData }
                     }
-                    guard exact else { self.store.usage = local; LimitWarning.check(store: self.store); return }
+                    self.usageGate.follow(account: account)
+                    guard exact, self.store.exactUsageOn else {
+                        self.usageGate.reset()
+                        self.store.usage = local
+                        LimitWarning.check(store: self.store)
+                        return
+                    }
+                    // No request while a 429 is being waited out, or while one is already out.
+                    guard let request = self.usageGate.begin(now: Date()) else {
+                        if self.usageGate.isWaiting(now: Date()) {
+                            self.store.usage = self.usageGate.shownWhileLimited(local: local, now: Date())
+                        }
+                        return
+                    }
                     Task { @MainActor in
                         var result = await ExactUsage.fetch()
                         if case .failure(.expired) = result, Date().timeIntervalSince(self.lastRenewal) > 600 {
@@ -258,22 +271,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, SPUStandardUserDriverD
                                 else { Log.note("asked Claude Code to renew its sign-in, still unavailable") }
                             }
                         }
-                        switch result {
-                        case .success(let reading):
-                            self.store.usage = reading
-                            self.lastUsageNote = nil
+                        // Turned off while the request was out: that refresh already shows the estimate.
+                        guard self.store.exactUsageOn,
+                              let shown = self.usageGate.finish(request, result, local: local, now: Date()) else { return }
+                        self.store.usage = shown.reading
+                        if let line = shown.log { Log.note("exact usage unavailable: \(line)") }
+                        if case .success(let reading) = result {
                             self.scanQueue.async { keeper.observe(reading, now: Date()) }
                             WeekWarning.check(store: self.store)
                             LimitWarning.check(store: self.store)
-                        case .failure(let failure):
-                            var fallback = local
-                            fallback.note = failure.message
-                            fallback.needsSignIn = failure.signInHelps
-                            self.store.usage = fallback
-                            if failure.message != self.lastUsageNote {
-                                Log.note("exact usage unavailable: \(failure.message)")
-                                self.lastUsageNote = failure.message
-                            }
                         }
                     }
                 }

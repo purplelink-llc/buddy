@@ -51,6 +51,7 @@ struct SettingsView: View {
                     Section {
                         Toggle("Answer questions from Buddy", isOn: Binding(get: { ui.answers }, set: { ui.setAnswers($0) }))
                             .disabled(!ui.connected)
+                        failureNote(.answers)
                     } footer: {
                         Text("When Claude asks a question, its choices appear in the list. You can still answer in the chat; the first answer counts. This changes one entry in ~/.claude/settings.json, with a backup beside it.")
                             .font(.caption).foregroundStyle(.secondary)
@@ -58,6 +59,7 @@ struct SettingsView: View {
                     Section {
                         Toggle("Review permission requests from terminal chats", isOn: Binding(get: { ui.approvals }, set: { ui.setApprovals($0) }))
                             .disabled(!ui.connected)
+                        failureNote(.approvals)
                     } footer: {
                         Text("Review… shows the whole command, then Deny or Allow once. Buddy never allows anything for later, and a request too long to show whole can only be allowed in the terminal. Chats in the Claude app are answered there. This changes one entry in ~/.claude/settings.json, with a backup beside it.")
                             .font(.caption).foregroundStyle(.secondary)
@@ -117,7 +119,14 @@ struct SettingsView: View {
                         }
                         if let note = store.usage?.note {
                             HStack(alignment: .firstTextBaseline) {
-                                Text(note).font(.caption).foregroundStyle(.orange)
+                                if let read = store.usage?.asOf {
+                                    TimelineView(.periodic(from: .now, by: 30)) { context in
+                                        Text(note + " Showing " + StatusSummary.keptAge(read, now: context.date) + ".")
+                                    }
+                                    .font(.caption).foregroundStyle(.orange)
+                                } else {
+                                    Text(note).font(.caption).foregroundStyle(.orange)
+                                }
                                 Spacer(minLength: 8)
                                 if store.usage?.needsSignIn == true {
                                     Button("Sign In…") { signIn(switching: false) }
@@ -244,6 +253,7 @@ struct SettingsView: View {
                         }
                     }
                 }
+                if row.label == "Hook" { failureNote(.connect, .disconnect) }
             }
             HStack {
                 Button("Reveal Log") { Self.revealLog() }
@@ -252,6 +262,17 @@ struct SettingsView: View {
         } footer: {
             Text("The hook is a small program Claude Code runs to tell Buddy what each chat is doing. Accessibility lets Buddy type \"continue\" or press Try again in the Claude app. Everything else works without Accessibility.")
                 .font(.caption).foregroundStyle(.secondary)
+        }
+    }
+
+    /// Why the last change from one of these controls failed, under the control.
+    @ViewBuilder private func failureNote(_ controls: HookConnection.Control...) -> some View {
+        if let failure = ui.setupFailure, controls.contains(failure.control) {
+            Text(failure.message)
+                .font(.caption).foregroundStyle(.orange)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .textSelection(.enabled)
         }
     }
 

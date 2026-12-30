@@ -120,8 +120,13 @@ let fd = mkstemp(&template)
 guard fd >= 0 else { exit(0) }
 // "Answer" is a second entry for PermissionRequest, for Claude's questions only. It and "Approve" name the reply they wait for.
 let answerID = event == "Answer" || event == "Approve" ? String(String(cString: template).suffix(6)) : ""
-let header = ([env("__CFBundleIdentifier"), env("CLAUDE_CODE_HOST_SESSION_ID"), tty, claude]
-    + (answerID.isEmpty ? [] : [answerID, claudeProcess(from: getpid())])).joined(separator: "\t") + "\n"
+var fields = [env("__CFBundleIdentifier"), env("CLAUDE_CODE_HOST_SESSION_ID"), tty, claude]
+// Append one at a time. Swift 6.2.4 with -O miscompiles `fields + (waits ? [a, b] : [])` here, and the hook segfaults.
+if !answerID.isEmpty {
+    fields.append(answerID)
+    fields.append(claudeProcess(from: getpid()))
+}
+let header = fields.joined(separator: "\t") + "\n"
 let ok = writeAll(fd, Array(header.utf8)) && writeAll(fd, payload)
 close(fd)
 let tmp = String(cString: template)
@@ -129,7 +134,9 @@ if ok { rename(tmp, tmp + ".json") } else { unlink(tmp) }
 guard ok, !answerID.isEmpty else { exit(0) }
 
 // Wait for Buddy's reply and pass it on. The question or prompt is on screen in the chat meanwhile. Escape there makes Claude
-// Code stop this process; an answer there does not, so Buddy then sends an empty reply. It also leaves, saying nothing, when Buddy quits (the folder goes) or Claude does.
+// Code stop this process; an answer to a question there does not, so Buddy then sends an empty reply. For a permission request
+// (Claude Code 2.1.358), a plain No to the chat's own request stops it too; a Yes, a No with an instruction and a No to a
+// helper leave it waiting. It also leaves, saying nothing, when Buddy quits (the folder goes) or Claude does.
 let reply = inbox + "/answer." + answerID
 let folder = open(inbox, O_EVTONLY)
 let queue = kqueue()

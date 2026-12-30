@@ -26,7 +26,7 @@ func askTests() async {
 
     // MARK: in the list
     var hookRuns = true, taken = true, sent: [String] = []
-    let store = Store(defaults: UserDefaults(suiteName: "buddy-tests-ask-\(UUID().uuidString)")!, sound: { _ in }, processRuns: { _ in hookRuns })
+    let store = Store(defaults: UserDefaults(suiteName: scratchSuite("buddy-tests-ask-\(UUID().uuidString)"))!, sound: { _ in }, processRuns: { _ in hookRuns })
     var released: [String] = []
     store.onAnswerElsewhere = { released.append($0) }
     store.onAnswer = { _, id in sent.append(id); return taken }
@@ -62,10 +62,10 @@ func askTests() async {
     expect(store.sessions["A"]!.mood == .attention && store.sessions["A"]!.attentionText.contains("didn't arrive"), "a late answer says so")
 
     // MARK: the settings entry
-    let merged = HookSetup.merged(["model": "opus"], answers: true)
+    let merged = try! HookSetup.merged(["model": "opus"], answers: true)
     let groups = (merged["hooks"] as! [String: Any])["PermissionRequest"] as! [[String: Any]]
     expect(groups.count == 2 && groups[1]["matcher"] as? String == "AskUserQuestion" && HookSetup.hasAnswers(merged), "answering adds one entry")
-    expect(!HookSetup.hasAnswers(HookSetup.merged(merged)) && NSDictionary(dictionary: HookSetup.unmerged(merged)).isEqual(to: ["model": "opus"]), "and comes out whole")
+    expect(!HookSetup.hasAnswers(try! HookSetup.merged(merged)) && NSDictionary(dictionary: HookSetup.unmerged(merged)).isEqual(to: ["model": "opus"]), "and comes out whole")
     expect(RowLayout.listHeight([330, 46], tallest: 330) == 332 + 0 && RowLayout.listHeight([900], tallest: 900) == 460, "a question shows whole, up to a point")
 
     // MARK: the real hook
@@ -93,25 +93,33 @@ func askTests() async {
         }
         return nil
     }
+    /// A hook whose question never arrived, most likely because it crashed: say how it ended.
+    func missing(_ p: Process) {
+        let running = p.isRunning
+        if running { p.terminate() }
+        expectHookExit(p, "a question's hook", sent: running ? SIGTERM : nil)
+        expect(false, "the hook passes the question on")
+    }
     let (first, out) = start()
-    var live = await waiting()
-    expect(live?.hook?.pid == first.processIdentifier && live?.hook?.isRunning == true, "the hook names itself and waits")
-    live?.answer("Green"); live?.answer("a \"quoted\" – naïve answer")
-    let bytes = live!.reply!  // once: the order of JSON keys can differ between two calls
-    let arrived = await Ask.deliver(bytes, id: live!.id, inbox: inbox)
-    first.waitUntilExit()
+    guard var live = await waiting() else { return missing(first) }
+    expect(live.hook?.pid == first.processIdentifier && live.hook?.isRunning == true, "the hook names itself and waits")
+    live.answer("Green"); live.answer("a \"quoted\" – naïve answer")
+    let bytes = live.reply!  // once: the order of JSON keys can differ between two calls
+    let arrived = await Ask.deliver(bytes, id: live.id, inbox: inbox)
+    expectHookExit(first, "answering")
     let printed = out.fileHandleForReading.readDataToEndOfFile()
-    expect(arrived && printed == bytes && first.terminationStatus == 0, "the answer reaches Claude Code unchanged")
+    expect(arrived && printed == bytes, "the answer reaches Claude Code unchanged")
     let (freed, empty) = start()
-    let settled = await waiting()
-    let let_go = await Ask.deliver(Data(), id: settled!.id, inbox: inbox)
-    freed.waitUntilExit()
-    expect(let_go && freed.terminationStatus == 0 && empty.fileHandleForReading.readDataToEndOfFile().isEmpty, "an empty reply ends the hook without a word")
+    guard let settled = await waiting() else { return missing(freed) }
+    let let_go = await Ask.deliver(Data(), id: settled.id, inbox: inbox)
+    expectHookExit(freed, "an empty reply")
+    expect(let_go && empty.fileHandleForReading.readDataToEndOfFile().isEmpty, "an empty reply ends the hook without a word")
     let (second, silent) = start()
-    let gone = await waiting()
-    second.terminate(); second.waitUntilExit()
-    expect(gone?.hook?.isRunning == false, "a stopped hook is noticed")
-    let late = await Ask.deliver(live!.reply!, id: gone!.id, inbox: inbox)
+    guard let gone = await waiting() else { return missing(second) }
+    second.terminate()
+    expectHookExit(second, "a stopped hook", sent: SIGTERM)
+    expect(gone.hook?.isRunning == false, "a stopped hook is noticed")
+    let late = await Ask.deliver(live.reply!, id: gone.id, inbox: inbox)
     expect(!late && (try! FileManager.default.contentsOfDirectory(atPath: inbox.path)).isEmpty, "a late answer is taken back")
     _ = silent
     let (third, nothing) = start()
