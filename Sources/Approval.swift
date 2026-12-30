@@ -65,10 +65,17 @@ struct Approval: Equatable {
     /// Characters that draw nothing, or reorder the text around them, are written out.
     static func visible(_ text: String) -> String {
         var out = ""
-        for u in text.unicodeScalars {
+        let scalars = Array(text.unicodeScalars)
+        for (i, u) in scalars.enumerated() {
+            // U+FE0F is part of ordinary emoji: kept right after one (© ❤), or in a keycap such as 1 FE0F 20E3.
+            let emoji = u == "\u{FE0F}" && i > 0 && scalars[i - 1].properties.isEmoji
+                && (!scalars[i - 1].isASCII || i + 1 < scalars.count && scalars[i + 1] == "\u{20E3}")
             switch u.properties.generalCategory {
             case _ where u == "\n": out.unicodeScalars.append(u)
             case _ where u == "\t": out += "    "
+            // Fillers, selectors and the blank braille cell are letters, marks or symbols, yet draw nothing.
+            case _ where u.properties.isDefaultIgnorableCodePoint && !emoji || u == "\u{2800}":
+                out += "\\u{\(String(u.value, radix: 16))}"
             case .control, .format, .surrogate, .privateUse, .unassigned, .lineSeparator, .paragraphSeparator:
                 out += "\\u{\(String(u.value, radix: 16))}"
             case .spaceSeparator where u != " ": out += "\\u{\(String(u.value, radix: 16))}"

@@ -10,6 +10,17 @@ try? FileManager.default.createDirectory(at: outDir, withIntermediateDirectories
 UserDefaults.standard.set(true, forKey: "setupDeferred")  // no first-run banner in the images
 PillView.plainListForImages = true
 
+/// The name for a test's own `UserDefaults` suite, as a path in the temporary folder.
+///
+/// A plain name makes cfprefsd write `~/Library/Preferences/<name>.plist`. Removing the domain only empties that file, and
+/// deleting it does not last, because cfprefsd writes it again a few seconds later. A suite named by an absolute path keeps
+/// its file at that path, so nothing reaches the real folder, even when a test fails or crashes.
+func scratchSuite(_ name: String) -> String {
+    let folder = FileManager.default.temporaryDirectory.appendingPathComponent("scratch-defaults", isDirectory: true)
+    try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+    return folder.appendingPathComponent(name).path
+}
+
 func event(_ json: String, at date: Date = Date()) -> HookEvent {
     HookEvent(data: Data(("com.apple.Terminal\t\tttys001\n" + json).utf8), date: date)!
 }
@@ -18,7 +29,7 @@ func event(_ json: String, at date: Date = Date()) -> HookEvent {
 func render(_ name: String, height: CGFloat, expanded: Bool, _ events: [HookEvent], autoOn: Bool = false,
             usage: UsageReading? = nil, week: Bool = false, hide: Bool = false, open: String? = nil, review: String? = nil, asleep: Bool = false) {
     PillView.asleepForImages = asleep
-    let defaults = UserDefaults(suiteName: "buddy-demo-\(UUID().uuidString)")!
+    let defaults = UserDefaults(suiteName: scratchSuite("buddy-demo-\(UUID().uuidString)"))!
     defaults.set(autoOn, forKey: "autoTypeContinue")
     if week { defaults.set("week", forKey: "notchWindow") }
     let store = Store(defaults: defaults, sound: { _ in })
@@ -169,7 +180,7 @@ MainActor.assumeIsolated {
     if CommandLine.arguments.contains("settings") {
         NSApplication.shared.setActivationPolicy(.accessory)
         for (tab, name) in [(SettingsView.Tab.general, "general"), (.usage, "usage"), (.status, "status")] {
-            let store = Store(defaults: UserDefaults(suiteName: "buddy-demo-\(UUID().uuidString)")!, sound: { _ in })
+            let store = Store(defaults: UserDefaults(suiteName: scratchSuite("buddy-demo-\(UUID().uuidString)"))!, sound: { _ in })
             let ui = UIState(store: store, geometry: NotchGeometry(screenFrame: NSRect(x: 0, y: 0, width: 760, height: 500), notchWidth: 186, barHeight: 32))
             let host = NSHostingView(rootView: SettingsView(store: store, ui: ui, tab: tab))
             let window = NSWindow(contentRect: NSRect(x: 60, y: 60, width: 460, height: 700), styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)

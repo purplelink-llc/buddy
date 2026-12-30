@@ -108,7 +108,7 @@ final class FakeMac {
 
 @MainActor
 func continueTests() async {
-    let defaults = UserDefaults(suiteName: "buddy-continue-tests-\(UUID().uuidString)")!
+    let defaults = UserDefaults(suiteName: scratchSuite("buddy-continue-tests-\(UUID().uuidString)"))!
     defaults.set(true, forKey: "autoTypeContinue")
     var fake = FakeMac()
     let store = Store(defaults: defaults, sound: { _ in }, now: { fake.clock })

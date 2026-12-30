@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.16.1
+
+### Changed
+- When Connect, Disconnect or one of the two switches for questions and permission requests fails, Buddy says why and what to do, beside the control. A failed Connect also says so in the banner.
+- The permission card writes out more characters that would draw nothing, such as blank filler letters and the empty braille pattern. Accented letters and single emoji read as before. A few variant marks are now written out too.
+
+### Fixed
+- **Your other hooks.** Connecting, repairing, disconnecting and the two switches take out only Buddy's own hook. Before, another hook in the same group went with it. Buddy also keeps entries it cannot read, and refuses to connect if that would mean replacing one.
+- **Your settings file.** If `~/.claude/settings.json` is a link, Buddy updates the file it points to and the link stays. The file keeps its permission mode. A file that cannot be read, or a link that leads nowhere, is no longer treated as empty.
+- If `settings.json` changes while Buddy is saving, Buddy reads it again and applies its change to the newer file. If it keeps changing, Buddy leaves it alone. An edit made in the instant just before the save can still be lost.
+- A switch no longer shows as off just because `settings.json` has become unreadable.
+- A rate limit on exact usage now says it is a rate limit, without telling you to sign in again. Buddy waits before asking again, and keeps your last exact numbers on screen with their age while they still apply. A server error at Anthropic no longer tells you to sign in either.
+- A permission request you answered in the terminal no longer stays in the list after a No with an instruction, a No to a helper or a failed command, or while a command you approved is still running. Clearing can take up to about 20 seconds. If you approve a long command for a helper, the request stays until the command ends. Checked only with the terminal `claude` 2.1.358.
+
 ## 0.16.0
 
 ### Added

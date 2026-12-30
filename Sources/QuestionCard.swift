@@ -85,7 +85,9 @@ struct QuestionCard: View {
     private var answer: String {
         let own = other.trimmingCharacters(in: .whitespacesAndNewlines)
         let labels = picked.sorted().map { question.options[$0].label }
-        return (labels + (own.isEmpty ? [] : [own])).joined(separator: ", ")
+        var parts = labels
+        if !own.isEmpty { parts.append(own) }
+        return parts.joined(separator: ", ")
     }
 
     private func finish() { if ready, !answer.isEmpty { send(answer) } }

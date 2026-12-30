@@ -105,6 +105,8 @@ struct Session: Identifiable {
     var approvals: [Approval] = []
     /// The latest tool calls (id: what was called), to tell which one a finished tool was.
     var calls: [(id: String, key: Int)] = []
+    /// What it has waited on since it began waiting. `key` is nil for anything but a permission request: that never settles here.
+    var waits: [(key: Int?, agent: String, asked: Date)] = []
     /// Makes no sound and never opens the list by itself.
     var muted = false
 
@@ -572,7 +574,9 @@ final class Store: ObservableObject {
     }
 
     private func flag(_ s: inout Session, _ text: String, _ e: HookEvent) {
-        if s.mood != .attention { s.acknowledged = false; s.waitingSince = e.date }
+        if s.mood != .attention { s.acknowledged = false; s.waitingSince = e.date; s.waits = [] }
+        let permission = e.name == "PermissionRequest" && e.tool != "AskUserQuestion" && e.tool != "ExitPlanMode"
+        s.waits.append((permission ? Approval.key(e.agent, e.tool, e.input) : nil, e.agent, e.date))
         s.waitingAgent = e.agent
         s.mood = .attention
         s.attentionText = text
@@ -650,7 +654,9 @@ final class Store: ObservableObject {
         }
     }
 
-    /// The terminal ends the hook when you answer there. After its time limit the prompt is still open.
+    /// Claude Code (2.1.358) ends the hook on Escape, and on a plain No to the chat's own request; not on Yes, on No with an
+    /// instruction or on No to a helper (see `settleAnswered`). After the hook's time limit the prompt is still open.
+    /// (Seen for permission requests; questions have their own path.)
     private func hookEnded(_ id: String, _ approvalID: String) {
         guard var s = sessions[id], let i = s.approvals.firstIndex(where: { $0.id == approvalID }), !s.approvals[i].sent else { return }
         let timedOut = now().timeIntervalSince(s.approvals[i].asked) > TimeInterval(HookSetup.answerTimeout - 30)
@@ -658,6 +664,21 @@ final class Store: ObservableObject {
         if !timedOut { Self.afterApproval(&s) }
         sessions[id] = s
         if peek == id, s.mood != .attention { endPeek() }
+    }
+
+    /// A Yes sends nothing until the command is over, and a No with an instruction, a No to a helper and a failed command
+    /// send no event Buddy hears. Claude Code writes them to the transcript. Drops the requests it shows as answered.
+    private static func settleAnswered(_ s: inout Session) -> Bool {
+        let open = s.waits.filter { wait in
+            guard let key = wait.key, let call = s.calls.last(where: { $0.key == key }) else { return true }
+            return !Transcript.wasAnswered(call.id, at: s.transcriptPath, agent: wait.agent, since: wait.asked)
+        }
+        guard open.count < s.waits.count else { return false }
+        let settled = Set(s.waits.compactMap(\.key)).subtracting(open.compactMap(\.key))
+        s.approvals.removeAll { !$0.sent && settled.contains($0.key) }
+        s.waits = open
+        if !s.approvals.isEmpty || open.isEmpty { afterApproval(&s) } else { s.waitingAgent = open[open.count - 1].agent }
+        return true
     }
 
     /// On to the next request, or back to work.
@@ -817,6 +838,13 @@ final class Store: ObservableObject {
         for s in sessions.values {
             // Pressing Escape in the chat ends the hook without a word.
             if let ask = s.ask, !ask.sent, let hook = ask.hook, !processRuns(hook) { sessions[s.id]?.ask = nil }
+        }
+        for var s in sessions.values where s.mood == .attention {
+            let before = s.approvals
+            guard Self.settleAnswered(&s) else { continue }
+            for old in before where !old.sent && !s.approvals.contains(where: { $0.id == old.id }) { onAnswerElsewhere?(old.id) }
+            sessions[s.id] = s
+            if peek == s.id, s.mood != .attention { endPeek() }
         }
         for var s in sessions.values where s.mood >= .working && now.timeIntervalSince(s.updated) > 10 {
             if Transcript.wasInterrupted(at: s.transcriptPath) {
@@ -1167,6 +1195,38 @@ enum Transcript {
             if type == "user", isMarker(entry) { return true }
         }
         return false
+    }
+
+    /// True when the transcript (a helper has its own, beside the chat's) says, after `since`, that the call started
+    /// (Claude Code 2.1.358 writes that for a command once you say yes) or has a result. Neither is there while you are asked.
+    static func wasAnswered(_ call: String, at path: String, agent: String, since: Date, tailBytes: UInt64 = 256 * 1024) -> Bool {
+        guard !path.isEmpty, !call.isEmpty, agent.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "-" || $0 == "_") }) else { return false }
+        let file = agent.isEmpty ? path : (path as NSString).deletingPathExtension + "/subagents/agent-\(agent).jsonl"
+        guard let handle = FileHandle(forReadingAtPath: file) else { return false }
+        defer { try? handle.close() }
+        guard let size = try? handle.seekToEnd() else { return false }
+        try? handle.seek(toOffset: size > tailBytes ? size - tailBytes : 0)
+        guard let data = try? handle.readToEnd() else { return false }
+        let format = ISO8601DateFormatter()
+        format.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        for line in data.split(separator: 0x0A).reversed() {
+            guard String(decoding: line, as: UTF8.self).contains(call),
+                  let entry = (try? JSONSerialization.jsonObject(with: Data(line))) as? [String: Any],
+                  isAnswer(entry, to: call),
+                  let written = (entry["timestamp"] as? String).flatMap(format.date(from:)) else { continue }
+            return written >= since
+        }
+        return false
+    }
+
+    private static func isAnswer(_ entry: [String: Any], to call: String) -> Bool {
+        switch entry["type"] as? String {
+        case "call-started": return entry["toolUseId"] as? String == call
+        case "user":
+            let content = (entry["message"] as? [String: Any])?["content"] as? [[String: Any]] ?? []
+            return content.contains { $0["type"] as? String == "tool_result" && $0["tool_use_id"] as? String == call }
+        default: return false
+        }
     }
 
     /// The error, its message and its time, when the newest real entry is a usage-limit error

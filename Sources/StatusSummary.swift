@@ -39,7 +39,7 @@ struct StatusSummary: Equatable {
                         value: accessibilityGranted ? "Granted" : "Not granted",
                         tone: accessibilityGranted ? .good : .attention))
 
-        rows.append(usageRow(exactUsageOn: exactUsageOn, usage: usage))
+        rows.append(usageRow(exactUsageOn: exactUsageOn, usage: usage, now: now))
 
         return StatusSummary(offersAccessibilitySettings: !accessibilityGranted, rows: rows)
     }
@@ -57,7 +57,7 @@ struct StatusSummary: Equatable {
                             accessibilityGranted: accessibilityGranted, exactUsageOn: exactUsageOn, usage: usage)
         var lines = ["Buddy diagnostics", "App: \(appVersion) (\(appBuild))", macOS, "Hardware: \(arch)"]
         for row in summary.rows {
-            let value = row.label == "Exact usage" ? usageRow(exactUsageOn: exactUsageOn, usage: usage, includeNote: false).value : row.value
+            let value = row.label == "Exact usage" ? usageRow(exactUsageOn: exactUsageOn, usage: usage, now: now, includeNote: false).value : row.value
             lines.append("\(row.label): \(value)")
         }
         lines.append("Chat titles: \(chatTitlesUnavailable ? "unavailable" : "available")")
@@ -87,6 +87,12 @@ struct StatusSummary: Equatable {
         return "Last Continue: \(word) at \(f.string(from: last.at))"
     }
 
+    /// "numbers from 12 min ago", for exact numbers kept through a rate limit.
+    static func keptAge(_ read: Date, now: Date) -> String {
+        let age = lastEventText(read, now: now)
+        return "numbers from " + (age == "Just now" ? "just now" : age)
+    }
+
     static func lastEventText(_ date: Date?, now: Date) -> String {
         guard let date else { return "None since launch" }
         let seconds = now.timeIntervalSince(date)
@@ -98,12 +104,15 @@ struct StatusSummary: Equatable {
         return "\(hours / 24) d ago"
     }
 
-    static func usageRow(exactUsageOn: Bool, usage: UsageReading?, includeNote: Bool = true) -> Row {
+    static func usageRow(exactUsageOn: Bool, usage: UsageReading?, now: Date = Date(), includeNote: Bool = true) -> Row {
         guard exactUsageOn else {
             return Row(label: "Exact usage", value: "Off (estimate from chats on this Mac)", tone: .neutral)
         }
         guard let usage else {
             return Row(label: "Exact usage", value: "On, waiting for the first reading", tone: .neutral)
+        }
+        if let read = usage.asOf {
+            return Row(label: "Exact usage", value: "On, rate limited; showing \(keptAge(read, now: now))", tone: .neutral)
         }
         if usage.exact { return Row(label: "Exact usage", value: "On, reading from Anthropic", tone: .good) }
         if usage.needsSignIn {
